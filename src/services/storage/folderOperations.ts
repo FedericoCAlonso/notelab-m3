@@ -372,6 +372,26 @@ async function moveOrRenameFolderPath(
     });
   }
 
+  // 2b. Remap local reactive Markdown (.md) docs inside the folder
+  if (deps.storage.listAllReactiveDocs && deps.storage.deleteReactiveDoc && deps.storage.putReactiveDoc) {
+    const allReactive = await deps.storage.listAllReactiveDocs();
+    for (const rdoc of allReactive) {
+      const remapped = remapPathPrefix(rdoc.path, cleanOld, cleanNew);
+      if (!remapped) continue;
+      await deps.storage.deleteReactiveDoc(rdoc.path);
+      await deps.storage.deleteOutboxItem(rdoc.path, 'jupyter');
+      await deps.storage.deleteOutboxItem(rdoc.path, 'cloud');
+      await deps.storage.putReactiveDoc({
+        ...rdoc,
+        path: remapped,
+        updatedAt: Date.now(),
+        pendingSync: true,
+        pendingCloudSync: deps.cloudProvider.isConfigured(),
+        cloudSha: null,
+      });
+    }
+  }
+
   // 3. Rename/Move on Jupyter Server
   let jupyterRenamed = false;
   try {
@@ -611,6 +631,18 @@ export async function deleteFolderOp(
     await deps.storage.deleteNotebook(rec.path);
     await deps.storage.deleteOutboxItem(rec.path, 'jupyter');
     await deps.storage.deleteOutboxItem(rec.path, 'cloud');
+  }
+
+  // Delete reactive Markdown (.md) docs inside the folder as well
+  if (deps.storage.listAllReactiveDocs && deps.storage.deleteReactiveDoc) {
+    const allReactive = await deps.storage.listAllReactiveDocs();
+    for (const rdoc of allReactive) {
+      if (isDescendantOrSelf(rdoc.path, cleanDir)) {
+        await deps.storage.deleteReactiveDoc(rdoc.path);
+        await deps.storage.deleteOutboxItem(rdoc.path, 'jupyter');
+        await deps.storage.deleteOutboxItem(rdoc.path, 'cloud');
+      }
+    }
   }
 
   if (options.scope === 'everywhere') {

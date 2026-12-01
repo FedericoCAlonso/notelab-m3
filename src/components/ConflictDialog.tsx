@@ -101,7 +101,7 @@ export const ConflictDialog: React.FC<ConflictDialogProps> = ({
             <div className="min-w-0">
               <div className="text-sm font-semibold">Guardar copia local (Recomendado)</div>
               <div className="text-xs opacity-85">
-                Respalda tus cambios locales en otro .ipynb y descarga la versión remota
+                Respalda tus cambios locales en otro {conflict.docKind === 'md' ? '.md' : '.ipynb'} y descarga la versión remota
               </div>
             </div>
           </button>

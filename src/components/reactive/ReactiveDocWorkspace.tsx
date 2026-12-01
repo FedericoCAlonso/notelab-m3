@@ -45,6 +45,7 @@ import {
   TableBlock,
 } from '../../engine/parser/types';
 import {
+  buildPythonBlockCacheKeys,
   buildReactivePythonPreamble,
   isPythonCodeLanguage,
 } from '../../engine/python/reactivePythonBridge';
@@ -214,10 +215,15 @@ export const ReactiveDocWorkspace: React.FC<ReactiveDocWorkspaceProps> = ({
     setPythonRuns({});
   }, [docPath]);
 
-  const pythonBlockKeyMap = useMemo(() => {
-    const map = new Map<string, string>();
+  const pythonBlockKeyMap = useMemo(
+    () => buildPythonBlockCacheKeys(pythonBlocks),
+    [pythonBlocks]
+  );
+
+  const pythonBlockIndexMap = useMemo(() => {
+    const map = new Map<string, { idx: number; content: string }>();
     pythonBlocks.forEach((b, idx) => {
-      map.set(b.id, `py-${idx}`);
+      map.set(b.id, { idx, content: b.content });
     });
     return map;
   }, [pythonBlocks]);
@@ -228,7 +234,17 @@ export const ReactiveDocWorkspace: React.FC<ReactiveDocWorkspaceProps> = ({
       if (live) return live;
       const cacheKey = pythonBlockKeyMap.get(blockId);
       if (!cacheKey) return undefined;
-      const cached = cachedPythonOutputs[cacheKey];
+      let cached = cachedPythonOutputs[cacheKey];
+      // Seamless read-only fallback for legacy positional keys (`py-0`, `py-1`) when code matches
+      if (!cached) {
+        const meta = pythonBlockIndexMap.get(blockId);
+        if (meta) {
+          const legacy = cachedPythonOutputs[`py-${meta.idx}`];
+          if (legacy && legacy.lastRunCode === meta.content) {
+            cached = legacy;
+          }
+        }
+      }
       if (!cached) return undefined;
       return {
         running: false,
@@ -239,7 +255,7 @@ export const ReactiveDocWorkspace: React.FC<ReactiveDocWorkspaceProps> = ({
         fromCache: true,
       };
     },
-    [pythonRuns, pythonBlockKeyMap, cachedPythonOutputs]
+    [pythonRuns, pythonBlockKeyMap, pythonBlockIndexMap, cachedPythonOutputs]
   );
 
   const handleRunPythonBlock = useCallback(
@@ -819,12 +835,23 @@ export const ReactiveDocWorkspace: React.FC<ReactiveDocWorkspaceProps> = ({
           </button>
         )}
 
-        {/* Export .tex (LaTeX) button */}
+        {/* Export .tex / .zip (LaTeX + figuras) button */}
         <button
           type="button"
-          onClick={() => downloadReactiveLatex(docPath, evaluated)}
+          onClick={() => {
+            const livePythonOutputs: Record<string, CellOutput[]> = {};
+            for (const [bid, run] of Object.entries(pythonRuns)) {
+              if (run.outputs.length > 0) {
+                livePythonOutputs[bid] = run.outputs;
+              }
+            }
+            downloadReactiveLatex(docPath, evaluated, {
+              pythonOutputCache: cachedPythonOutputs,
+              livePythonOutputs,
+            });
+          }}
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-full text-xs font-medium bg-surface-container hover:bg-surface-container-high text-on-surface transition-colors"
-          title="Exportar memoria evaluada a LaTeX (.tex)"
+          title="Exportar memoria evaluada a LaTeX (.tex o .zip con figuras)"
         >
           <Download className="w-3.5 h-3.5 text-primary" />
           <span>.tex</span>

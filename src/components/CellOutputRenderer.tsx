@@ -6,6 +6,7 @@ import {
   normalizeMultiline,
 } from '../types/nbformat';
 import { mapImportToPackage, parseMissingModule } from '../services/python/packageManager';
+import { sanitizeHtmlOutput } from '../utils/sanitize';
 
 interface CellOutputRendererProps {
   outputs: CellOutput[];
@@ -17,13 +18,6 @@ const ANSI_ESCAPE_REGEX = /\u001b\[[0-9;]*[a-zA-Z]/g;
 
 function stripAnsi(text: string): string {
   return text.replace(ANSI_ESCAPE_REGEX, '');
-}
-
-function sanitizeHtmlOutput(html: string): string {
-  return html
-    .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '')
-    .replace(/\son\w+="[^"]*"/gi, '')
-    .replace(/\son\w+='[^']*'/gi, '');
 }
 
 function renderMimeBundle(data: MimeBundle, key: string): React.ReactNode {

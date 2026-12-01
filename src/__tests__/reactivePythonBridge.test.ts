@@ -2,9 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { WELCOME_REACTIVE_DOC_CONTENT } from '../data/welcomeReactiveDoc';
 import { evaluateReactiveDocument } from '../engine/evaluator/evaluateDocument';
 import { parseReactiveDocument } from '../engine/parser/documentParser';
+import { CodeBlock } from '../engine/parser/types';
 import {
+  buildPythonBlockCacheKeys,
   buildReactivePythonPreamble,
   isPythonCodeLanguage,
+  parsePythonBlockId,
   parsePythonBlockVisibility,
 } from '../engine/python/reactivePythonBridge';
 
@@ -78,5 +81,49 @@ x = 10
     expect(parsePythonBlockVisibility(codeBlocks[0]!.meta)).toBe('output-only');
     expect(parsePythonBlockVisibility(codeBlocks[1]!.meta)).toBe('show-code');
     expect(parsePythonBlockVisibility(codeBlocks[2]!.meta)).toBe('hidden');
+  });
+
+  it('produces stable Python block cache keys that do not shift when inserting a new block above', () => {
+    const mdBefore = `
+\`\`\`python id=grafico_principal
+print("graf1")
+\`\`\`
+
+\`\`\`python
+x = 42
+print(x)
+\`\`\`
+`;
+    const mdAfter = `
+\`\`\`python
+# Bloque nuevo insertado arriba
+print("nuevo")
+\`\`\`
+
+\`\`\`python id=grafico_principal
+print("graf1 editado")
+\`\`\`
+
+\`\`\`python
+x = 42
+print(x)
+\`\`\`
+`;
+
+    const blocksBefore = parseReactiveDocument(mdBefore).blocks.filter(
+      (b): b is CodeBlock => b.kind === 'code' && isPythonCodeLanguage(b.language)
+    );
+    const blocksAfter = parseReactiveDocument(mdAfter).blocks.filter(
+      (b): b is CodeBlock => b.kind === 'code' && isPythonCodeLanguage(b.language)
+    );
+
+    const keysBefore = buildPythonBlockCacheKeys(blocksBefore);
+    const keysAfter = buildPythonBlockCacheKeys(blocksAfter);
+
+    expect(parsePythonBlockId(blocksBefore[0]!.meta)).toBe('grafico_principal');
+    expect(keysBefore.get(blocksBefore[0]!.id)).toBe('id:grafico_principal');
+    expect(keysAfter.get(blocksAfter[1]!.id)).toBe('id:grafico_principal');
+    // Un-named second block keeps the exact same content hash key even though its index shifted from 1 -> 2
+    expect(keysBefore.get(blocksBefore[1]!.id)).toBe(keysAfter.get(blocksAfter[2]!.id));
   });
 });

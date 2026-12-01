@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CommandId, CommandRegistry, RegisteredCommand } from './commands/CommandRegistry';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CommandRegistry } from './commands/CommandRegistry';
 import {
   DEFAULT_NOTEBOOK_PATH,
   createStarterNotebook,
@@ -7,7 +7,6 @@ import {
 import {
   ConnectionTestResult,
   JupyterHttpWebSocketGateway,
-  KernelSpecInfo,
 } from './services/jupyter/JupyterGateway';
 import {
   classifyConnectionError,
@@ -26,34 +25,15 @@ import {
   shareNotebookFile,
 } from './services/storage/notebookExport';
 import {
-  collectKnownFolders,
   generateUniqueNotebookPath,
   makeDuplicateNotebookPath,
   normalizeNotebookPath,
 } from './services/storage/unifiedFiles';
-import {
-  createFolderOp,
-  deleteFolderOp,
-  moveFolderOp,
-  moveNotebookOp,
-  renameFolderOp,
-} from './services/storage/folderOperations';
 import { processImageFileToAttachment } from './services/storage/imageAttachment';
-import { ActiveStdinPrompt } from './components/CellCard';
 import { DeleteNotebookScope } from './components/NavigationDrawer';
 import { CloudRemoteItem } from './services/cloud/CloudSyncProvider';
 import { GitHubContentsProvider } from './services/cloud/GitHubContentsProvider';
 import { SyncConflict, SyncEngine } from './services/sync/SyncEngine';
-import {
-  ExecutionQueueState,
-  KernelState,
-  clearExecutionQueue,
-  createInitialExecutionQueueState,
-  dequeueNextCellForExecution,
-  enqueueCellForExecution,
-  finishCellExecution,
-  transitionKernelState,
-} from './state/machines';
 import {
   CloudSyncSettings,
   ConnectionSettings,
@@ -73,15 +53,21 @@ import { ConnectionDialog } from './components/ConnectionDialog';
 import { ConflictDialog } from './components/ConflictDialog';
 import { DiscardDraftDialog } from './components/DiscardDraftDialog';
 import { PackagesDialog, PackageInstallRequest } from './components/PackagesDialog';
-import { PackageExecutor } from './services/python/packageManager';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { GlobalSearchModal } from './components/GlobalSearchModal';
+import { SearchHit } from './services/search/localSearchIndex';
 import { CellFab } from './components/CellFab';
 import { Snackbar, SnackbarMessage } from './components/Snackbar';
-import {
-  ReactiveDocWorkspace,
-  ReactivePythonExecutor,
-} from './components/reactive/ReactiveDocWorkspace';
 import { useReactiveDocs } from './hooks/useReactiveDocs';
+import { useKernelSession } from './hooks/useKernelSession';
+import { useAppShortcuts } from './hooks/useAppShortcuts';
+import { useFolderHandlers } from './hooks/useFolderHandlers';
+
+const ReactiveDocWorkspace = lazy(() =>
+  import('./components/reactive/ReactiveDocWorkspace').then((m) => ({
+    default: m.ReactiveDocWorkspace,
+  }))
+);
 
 function getDisplayTitleFromPath(path: string): string {
   const base = path.split('/').pop() || path;
@@ -124,18 +110,6 @@ export function App() {
     () => notebook.cells[0]?.id ?? null
   );
   const [editingCellId, setEditingCellId] = useState<string | null>(null);
-
-  const [kernelState, setKernelState] = useState<KernelState>('DISCONNECTED');
-  const [kernelSpecs, setKernelSpecs] = useState<KernelSpecInfo[]>([]);
-  const [selectedKernelName, setSelectedKernelName] = useState<string>('python3');
-  const kernelIdRef = useRef<string | null>(null);
-  const selectedKernelNameRef = useRef<string>('python3');
-  selectedKernelNameRef.current = selectedKernelName;
-  const [executionState, setExecutionState] = useState<ExecutionQueueState>(
-    createInitialExecutionQueueState
-  );
-  const [pendingStdin, setPendingStdin] = useState<ActiveStdinPrompt | null>(null);
-  const isProcessingQueueRef = useRef(false);
   const deletedCellRef = useRef<{ path: string; cell: NotebookCell; index: number } | null>(null);
 
   // Navigation & Modals
@@ -143,6 +117,7 @@ export function App() {
   const [connectionOpen, setConnectionOpen] = useState(false);
   const [connectionTab, setConnectionTab] = useState<'jupyter' | 'cloud'>('jupyter');
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [isTitleEditing, setIsTitleEditing] = useState(false);
 
   const [localNotebooks, setLocalNotebooks] = useState<StoredNotebookRecord[]>([]);
@@ -169,10 +144,6 @@ export function App() {
   activeCellIdRef.current = activeCellId;
   const editingCellIdRef = useRef(editingCellId);
   editingCellIdRef.current = editingCellId;
-  const executionStateRef = useRef(executionState);
-  executionStateRef.current = executionState;
-  const kernelStateRef = useRef(kernelState);
-  kernelStateRef.current = kernelState;
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
 
@@ -216,6 +187,7 @@ export function App() {
   const reactive = useReactiveDocs({
     storage,
     cloudProvider,
+    syncEngine,
     cloudEnabled: Boolean(settings.cloud?.enabled),
     onNotify: notifyFromReactive,
     onActivateReactiveMode: activateReactiveMode,
@@ -325,14 +297,66 @@ export function App() {
     [gateway, cloudProvider, recordDiscoveredFolders]
   );
 
-  // Subscribe to Gateway Kernel state + SyncEngine updates
-  useEffect(() => {
-    const unsubKernel = gateway.onKernelStateChange((nextState) => {
-      setKernelState(nextState);
-    });
+  // Helper to commit notebook mutations strictly into the local working buffer
+  const updateNotebook = useCallback(
+    (updater: (prev: NotebookDocument) => NotebookDocument) => {
+      const next = updater(notebookRef.current);
+      notebookRef.current = next;
+      setNotebook(next);
+      setHasUnsavedChanges(true);
 
+      const targetPath = currentPathRef.current;
+      dirtyBufferRef.current = { path: targetPath, notebook: next };
+      if (bufferTimerRef.current) {
+        clearTimeout(bufferTimerRef.current);
+      }
+      bufferTimerRef.current = setTimeout(() => {
+        bufferTimerRef.current = null;
+        const pending = dirtyBufferRef.current;
+        if (!pending) return;
+        dirtyBufferRef.current = null;
+        void syncEngine.saveDraftBuffer(pending.path, pending.notebook).then(() => {
+          void refreshLocalList();
+        });
+      }, 200);
+    },
+    [syncEngine, refreshLocalList]
+  );
+
+  // Decoupled Python Kernel & Execution Queue Session (Termux Jupyter + Pyodide WASM)
+  const {
+    runtimeMode,
+    kernelState,
+    setKernelState,
+    kernelSpecs,
+    selectedKernelName,
+    executionState,
+    pendingStdin,
+    resetJupyterKernelRef,
+    refreshKernelSpecs,
+    ensureKernelRunning,
+    handleSwitchRuntimeMode,
+    handleStartKernel,
+    handleInterruptKernel,
+    handleRestartKernel,
+    handleShutdownKernel,
+    handleSelectKernelSpec,
+    runCellById,
+    packageExecutor,
+    executeReactivePython,
+  } = useKernelSession({
+    gateway,
+    notebookRef,
+    editingCellIdRef,
+    setEditingCellId,
+    updateNotebook,
+    showSnackbar,
+  });
+
+  // Subscribe to SyncEngine updates
+  useEffect(() => {
     const unsubSync = syncEngine.subscribe((event) => {
-      if (event.path === currentPathRef.current) {
+      if (event.docKind !== 'md' && event.path === currentPathRef.current) {
         if (event.target === 'cloud') {
           setCloudSyncStatus(event.status);
         } else {
@@ -346,64 +370,11 @@ export function App() {
     });
 
     return () => {
-      unsubKernel();
       unsubSync();
       syncEngine.destroy();
       gateway.disconnectWebSocket();
     };
   }, [gateway, syncEngine, refreshLocalList]);
-
-  // Kernel lifecycle actions
-  const refreshKernelSpecs = useCallback(async (): Promise<string> => {
-    if (!gateway.listKernelSpecs) {
-      return notebookRef.current.metadata?.kernelspec?.name || selectedKernelNameRef.current;
-    }
-    try {
-      const { defaultName, specs } = await gateway.listKernelSpecs();
-      setKernelSpecs(specs);
-      const nbSpec = notebookRef.current.metadata?.kernelspec?.name;
-      const validNbSpec =
-        nbSpec && specs.some((s) => s.name === nbSpec) ? nbSpec : undefined;
-      const currentValid = specs.some((s) => s.name === selectedKernelNameRef.current)
-        ? selectedKernelNameRef.current
-        : undefined;
-      const resolved = validNbSpec || currentValid || defaultName || 'python3';
-      setSelectedKernelName(resolved);
-      selectedKernelNameRef.current = resolved;
-      return resolved;
-    } catch {
-      return notebookRef.current.metadata?.kernelspec?.name || selectedKernelNameRef.current;
-    }
-  }, [gateway]);
-
-  const ensureKernelRunning = useCallback(
-    async (overrideKernelName?: string): Promise<string> => {
-      if (
-        !overrideKernelName &&
-        kernelIdRef.current &&
-        (kernelStateRef.current === 'IDLE' || kernelStateRef.current === 'BUSY')
-      ) {
-        return kernelIdRef.current;
-      }
-      setKernelState((s) => transitionKernelState(s, { type: 'CONNECT' }));
-      try {
-        const targetName =
-          overrideKernelName ||
-          (await refreshKernelSpecs()) ||
-          'python3';
-        const info = await gateway.startKernel(targetName);
-        kernelIdRef.current = info.id;
-        setSelectedKernelName(targetName);
-        setKernelState((s) => transitionKernelState(s, { type: 'CONNECTED' }));
-        return info.id;
-      } catch (error) {
-        kernelIdRef.current = null;
-        setKernelState('DISCONNECTED');
-        throw error;
-      }
-    },
-    [gateway, refreshKernelSpecs]
-  );
 
   const applyDeepLinkIfPresent = useCallback(
     async (baseSettings: ConnectionSettings): Promise<{ settings: ConnectionSettings; applied: boolean }> => {
@@ -536,7 +507,7 @@ export function App() {
         );
         if (!applied) return;
         setSettings(nextSettings);
-        kernelIdRef.current = null;
+        resetJupyterKernelRef();
         gateway.disconnectWebSocket();
         gateway.configure(nextSettings.serverUrl, nextSettings.token);
         void browseDirectory('');
@@ -590,306 +561,6 @@ export function App() {
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [flushPendingBuffer]);
-
-  // Helper to commit notebook mutations strictly into the local working buffer
-  const updateNotebook = useCallback(
-    (updater: (prev: NotebookDocument) => NotebookDocument) => {
-      const next = updater(notebookRef.current);
-      notebookRef.current = next;
-      setNotebook(next);
-      setHasUnsavedChanges(true);
-
-      const targetPath = currentPathRef.current;
-      dirtyBufferRef.current = { path: targetPath, notebook: next };
-      if (bufferTimerRef.current) {
-        clearTimeout(bufferTimerRef.current);
-      }
-      bufferTimerRef.current = setTimeout(() => {
-        bufferTimerRef.current = null;
-        const pending = dirtyBufferRef.current;
-        if (!pending) return;
-        dirtyBufferRef.current = null;
-        void syncEngine.saveDraftBuffer(pending.path, pending.notebook).then(() => {
-          void refreshLocalList();
-        });
-      }, 200);
-    },
-    [syncEngine, refreshLocalList]
-  );
-
-  const handleStartKernel = useCallback(async () => {
-    try {
-      await ensureKernelRunning();
-      showSnackbar('Kernel Python iniciado en Termux', 'success');
-    } catch (error) {
-      showSnackbar(
-        error instanceof Error ? error.message : 'No se pudo iniciar el kernel',
-        'error'
-      );
-    }
-  }, [ensureKernelRunning, showSnackbar]);
-
-  const handleInterruptKernel = useCallback(async () => {
-    if (!kernelIdRef.current) return;
-    setPendingStdin(null);
-    try {
-      await gateway.interruptKernel(kernelIdRef.current);
-      showSnackbar('Ejecución interrumpida');
-    } catch {
-      showSnackbar('Error al interrumpir kernel', 'error');
-    }
-  }, [gateway, showSnackbar]);
-
-  const handleRestartKernel = useCallback(async () => {
-    setPendingStdin(null);
-    if (!kernelIdRef.current) {
-      await handleStartKernel();
-      return;
-    }
-    try {
-      setExecutionState((prev) => clearExecutionQueue(prev));
-      const info = await gateway.restartKernel(kernelIdRef.current);
-      kernelIdRef.current = info.id;
-      showSnackbar('Kernel reiniciado');
-    } catch {
-      showSnackbar('Error al reiniciar kernel', 'error');
-    }
-  }, [gateway, handleStartKernel, showSnackbar]);
-
-  const handleShutdownKernel = useCallback(async () => {
-    if (!kernelIdRef.current) return;
-    setPendingStdin(null);
-    const id = kernelIdRef.current;
-    kernelIdRef.current = null;
-    setExecutionState((prev) => clearExecutionQueue(prev));
-    try {
-      await gateway.shutdownKernel(id);
-      showSnackbar('Kernel apagado');
-    } catch {
-      setKernelState('DISCONNECTED');
-    }
-  }, [gateway, showSnackbar]);
-
-  const handleSelectKernelSpec = useCallback(
-    async (specName: string) => {
-      const spec = kernelSpecs.find((s) => s.name === specName);
-      setSelectedKernelName(specName);
-      selectedKernelNameRef.current = specName;
-
-      updateNotebook((prev) => ({
-        ...prev,
-        metadata: {
-          ...prev.metadata,
-          kernelspec: {
-            name: specName,
-            display_name: spec?.displayName || specName,
-            language: spec?.language || 'python',
-          },
-        },
-      }));
-
-      if (kernelIdRef.current) {
-        const oldId = kernelIdRef.current;
-        kernelIdRef.current = null;
-        setExecutionState((prev) => clearExecutionQueue(prev));
-        try {
-          await gateway.shutdownKernel(oldId);
-        } catch {
-          // ignore if already gone
-        }
-      }
-
-      try {
-        await ensureKernelRunning(specName);
-        showSnackbar(`Kernel cambiado a ${spec?.displayName || specName}`, 'success');
-      } catch (error) {
-        showSnackbar(
-          error instanceof Error ? error.message : 'No se pudo iniciar el kernel seleccionado',
-          'error'
-        );
-      }
-    },
-    [kernelSpecs, updateNotebook, gateway, ensureKernelRunning, showSnackbar]
-  );
-
-  // Ordered Execution Queue processor
-  const processExecutionQueue = useCallback(async () => {
-    if (isProcessingQueueRef.current) return;
-    isProcessingQueueRef.current = true;
-
-    try {
-      while (true) {
-        const { nextState, cellId } = dequeueNextCellForExecution(
-          executionStateRef.current
-        );
-        if (!cellId) break;
-
-        executionStateRef.current = nextState;
-        setExecutionState(nextState);
-
-        const targetCell = notebookRef.current.cells.find((c) => c.id === cellId);
-        if (!targetCell || targetCell.cell_type !== 'code') {
-          const doneState = finishCellExecution(
-            executionStateRef.current,
-            cellId,
-            false
-          );
-          executionStateRef.current = doneState;
-          setExecutionState(doneState);
-          continue;
-        }
-
-        // Clear prior outputs immediately before execution
-        updateNotebook((prev) => ({
-          ...prev,
-          cells: prev.cells.map((c) =>
-            c.id === cellId && c.cell_type === 'code'
-              ? { ...c, outputs: [], execution_count: null }
-              : c
-          ),
-        }));
-
-        let hasError = false;
-        try {
-          const kernelId = await ensureKernelRunning();
-          const result = await gateway.executeCode(kernelId, targetCell.source, {
-            onOutput: (partialOutputs, execCount) => {
-              updateNotebook((prev) => ({
-                ...prev,
-                cells: prev.cells.map((c) =>
-                  c.id === cellId && c.cell_type === 'code'
-                    ? {
-                        ...c,
-                        outputs: partialOutputs,
-                        execution_count: execCount ?? c.execution_count,
-                      }
-                    : c
-                ),
-              }));
-            },
-            onInputRequest: (req) => {
-              setPendingStdin({
-                cellId,
-                prompt: req.prompt,
-                password: req.password,
-                submit: (value) => {
-                  setPendingStdin(null);
-                  req.submit(value);
-                },
-                cancel: () => {
-                  setPendingStdin(null);
-                  req.cancel();
-                },
-              });
-            },
-          });
-
-          setPendingStdin((prev) => (prev?.cellId === cellId ? null : prev));
-          hasError = result.hasError;
-          updateNotebook((prev) => ({
-            ...prev,
-            cells: prev.cells.map((c) =>
-              c.id === cellId && c.cell_type === 'code'
-                ? {
-                    ...c,
-                    outputs: result.outputs,
-                    execution_count: result.executionCount,
-                  }
-                : c
-            ),
-          }));
-        } catch (error) {
-          setPendingStdin((prev) => (prev?.cellId === cellId ? null : prev));
-          hasError = true;
-          const errMsg =
-            error instanceof Error ? error.message : 'Error de ejecución en kernel';
-          updateNotebook((prev) => ({
-            ...prev,
-            cells: prev.cells.map((c) =>
-              c.id === cellId && c.cell_type === 'code'
-                ? {
-                    ...c,
-                    outputs: [
-                      {
-                        output_type: 'error',
-                        ename: 'KernelConnectionError',
-                        evalue: errMsg,
-                        traceback: [errMsg],
-                      },
-                    ],
-                  }
-                : c
-            ),
-          }));
-          showSnackbar(errMsg, 'error');
-        }
-
-        const finished = finishCellExecution(
-          executionStateRef.current,
-          cellId,
-          hasError
-        );
-        executionStateRef.current = finished;
-        setExecutionState(finished);
-      }
-    } finally {
-      isProcessingQueueRef.current = false;
-    }
-  }, [ensureKernelRunning, gateway, showSnackbar, updateNotebook]);
-
-  const runCellById = useCallback(
-    (cellId: string) => {
-      const cell = notebookRef.current.cells.find((c) => c.id === cellId);
-      if (!cell) return;
-
-      if (editingCellIdRef.current === cellId) {
-        setEditingCellId(null);
-        editingCellIdRef.current = null;
-      }
-
-      if (cell.cell_type === 'code') {
-        const queued = enqueueCellForExecution(executionStateRef.current, cellId);
-        executionStateRef.current = queued;
-        setExecutionState(queued);
-        void processExecutionQueue();
-      }
-    },
-    [processExecutionQueue]
-  );
-
-  // Package management (pip through the running kernel)
-  const packageExecutor = useCallback<PackageExecutor>(
-    async (code, options) => {
-      const kernelId = await ensureKernelRunning();
-      return gateway.executeCode(kernelId, code, {
-        onOutput: (outputs) => options?.onOutput?.(outputs),
-        timeoutMs: options?.timeoutMs,
-        storeHistory: false,
-      });
-    },
-    [ensureKernelRunning, gateway]
-  );
-
-  // Hybrid Python execution for Reactive Markdown (.md) blocks via the active Jupyter/Termux kernel
-  const executeReactivePython = useCallback<ReactivePythonExecutor>(
-    async (code, preamble, onOutput) => {
-      const kernelId = await ensureKernelRunning();
-      if (preamble.trim()) {
-        await gateway.executeCode(kernelId, preamble, {
-          storeHistory: false,
-        });
-      }
-      const res = await gateway.executeCode(kernelId, code, {
-        onOutput: (outputs) => onOutput(outputs),
-        storeHistory: false,
-      });
-      return {
-        outputs: res.outputs,
-        hasError: res.hasError,
-      };
-    },
-    [ensureKernelRunning, gateway]
-  );
 
   const handleOpenPackages = useCallback(() => {
     setPackageRequest(null);
@@ -1111,252 +782,33 @@ export function App() {
     [syncEngine, refreshLocalList]
   );
 
-  // Register Command Pattern shortcuts
-  const commandsList = useMemo<RegisteredCommand[]>(() => {
-    return [
-      {
-        id: 'cell.enterEdit',
-        label: 'Editar celda',
-        description: 'Entrar en modo edición en la celda activa',
-        shortcutDisplay: 'Enter',
-        bindings: [{ key: 'Enter', whenMode: 'VIEWING' }],
-        execute: () => {
-          const targetId =
-            activeCellIdRef.current ?? notebookRef.current.cells[0]?.id ?? null;
-          if (targetId) {
-            setActiveCellId(targetId);
-            setEditingCellId(targetId);
-          }
-        },
-      },
-      {
-        id: 'cell.runAndStay',
-        label: 'Renderizar / Ejecutar celda',
-        description: 'Renderiza Markdown o ejecuta Python y vuelve a lectura',
-        shortcutDisplay: 'Ctrl + Enter',
-        bindings: [{ key: 'Enter', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          const targetId = editingCellIdRef.current ?? activeCellIdRef.current;
-          if (targetId) {
-            runCellById(targetId);
-          }
-        },
-      },
-      {
-        id: 'cell.runAndAdvance',
-        label: 'Ejecutar y avanzar',
-        description: 'Renderiza/ejecuta la celda y pasa (o crea) la siguiente',
-        shortcutDisplay: 'Shift + Enter',
-        bindings: [{ key: 'Enter', shift: true, whenMode: 'ANY' }],
-        execute: () => {
-          const targetId = editingCellIdRef.current ?? activeCellIdRef.current;
-          if (!targetId) return;
-          runCellById(targetId);
-          const cells = notebookRef.current.cells;
-          const idx = cells.findIndex((c) => c.id === targetId);
-          const nextCell = idx >= 0 ? cells[idx + 1] : undefined;
-          if (nextCell) {
-            setActiveCellId(nextCell.id);
-            setEditingCellId(null);
-          } else {
-            handleInsertCellBelow(targetId, undefined, true);
-          }
-        },
-      },
-      {
-        id: 'cell.moveUp',
-        label: 'Celda anterior',
-        description: 'Navegar a la celda superior',
-        shortcutDisplay: 'Alt + ↑ / ↑',
-        bindings: [
-          { key: 'ArrowUp', alt: true, whenMode: 'ANY' },
-          { key: 'ArrowUp', whenMode: 'VIEWING' },
-        ],
-        execute: () => {
-          const cells = notebookRef.current.cells;
-          if (cells.length === 0) return;
-          const idx = cells.findIndex((c) => c.id === activeCellIdRef.current);
-          const prevIdx = idx > 0 ? idx - 1 : 0;
-          const prevCell = cells[prevIdx];
-          if (prevCell) {
-            setEditingCellId(null);
-            setActiveCellId(prevCell.id);
-          }
-        },
-      },
-      {
-        id: 'cell.moveDown',
-        label: 'Celda siguiente',
-        description: 'Navegar a la celda inferior',
-        shortcutDisplay: 'Alt + ↓ / ↓',
-        bindings: [
-          { key: 'ArrowDown', alt: true, whenMode: 'ANY' },
-          { key: 'ArrowDown', whenMode: 'VIEWING' },
-        ],
-        execute: () => {
-          const cells = notebookRef.current.cells;
-          if (cells.length === 0) return;
-          const idx = cells.findIndex((c) => c.id === activeCellIdRef.current);
-          const nextIdx =
-            idx >= 0 ? Math.min(cells.length - 1, idx + 1) : 0;
-          const nextCell = cells[nextIdx];
-          if (nextCell) {
-            setEditingCellId(null);
-            setActiveCellId(nextCell.id);
-          }
-        },
-      },
-      {
-        id: 'cell.insertBelow',
-        label: 'Nueva celda debajo',
-        description: 'Inserta una nueva celda debajo de la activa',
-        shortcutDisplay: 'Ctrl + B',
-        bindings: [{ key: 'b', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          handleInsertCellBelow(
-            editingCellIdRef.current ?? activeCellIdRef.current,
-            undefined,
-            true
-          );
-        },
-      },
-      {
-        id: 'cell.toggleType',
-        label: 'Alternar Markdown / Python',
-        description: 'Cambia el tipo de la celda activa',
-        shortcutDisplay: 'Ctrl + M',
-        bindings: [{ key: 'm', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          const targetId = editingCellIdRef.current ?? activeCellIdRef.current;
-          if (targetId) {
-            handleToggleCellType(targetId);
-          }
-        },
-      },
-      {
-        id: 'cell.toggleHideSource',
-        label: 'Ocultar / mostrar código',
-        description: 'Deja visible solo el resultado de la celda Python',
-        shortcutDisplay: 'Ctrl + H',
-        bindings: [{ key: 'h', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          const targetId = editingCellIdRef.current ?? activeCellIdRef.current;
-          if (targetId) {
-            handleToggleHideSource(targetId);
-          }
-        },
-      },
-      {
-        id: 'notebook.forceSync',
-        label: 'Sincronizar ahora',
-        description: 'Fuerza guardado inmediato en Jupyter Server',
-        shortcutDisplay: 'Ctrl + S',
-        bindings: [{ key: 's', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          void handleForceSync();
-        },
-      },
-      {
-        id: 'app.openShortcuts',
-        label: 'Guía rápida y Termux',
-        description: 'Abre o cierra el modal de atajos y ayuda',
-        shortcutDisplay: 'Ctrl + /',
-        bindings: [{ key: '/', ctrl: true, whenMode: 'ANY' }],
-        execute: () => {
-          setShortcutsOpen((prev) => !prev);
-        },
-      },
-    ];
-  }, [
-    handleForceSync,
+  const isAnyModalOpen =
+    drawerOpen ||
+    connectionOpen ||
+    shortcutsOpen ||
+    searchOpen ||
+    discardDialogOpen ||
+    packagesOpen ||
+    Boolean(activeConflict);
+
+  const { commandsList, handleEditorShortcut } = useAppShortcuts({
+    commandRegistry,
+    activeDocKind,
+    notebookRef,
+    activeCellIdRef,
+    editingCellIdRef,
+    isModalOpen: isAnyModalOpen,
+    isTitleEditing,
+    setActiveCellId,
+    setEditingCellId,
+    setShortcutsOpen,
+    setSearchOpen,
+    runCellById,
     handleInsertCellBelow,
     handleToggleCellType,
     handleToggleHideSource,
-    runCellById,
-  ]);
-
-  useEffect(() => {
-    commandRegistry.clear();
-    commandRegistry.registerMany(commandsList);
-  }, [commandRegistry, commandsList]);
-
-  // Global keyboard handler (when focus is outside CodeMirror)
-  useEffect(() => {
-    if (activeDocKind === 'md') {
-      return;
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('.cm-editor')) {
-        // CodeMirror's Prec.highest keymap handles shortcuts inside the editor
-        return;
-      }
-
-      const tag = target?.tagName?.toLowerCase();
-      const isTextInput =
-        tag === 'input' || tag === 'textarea' || Boolean(target?.isContentEditable);
-
-      const matched = commandRegistry.handleKeyEvent(e, {
-        activeCellId: activeCellIdRef.current,
-        activeCellState: editingCellIdRef.current ? 'EDITING' : 'VIEWING',
-        isModalOpen:
-          drawerOpen ||
-          connectionOpen ||
-          shortcutsOpen ||
-          discardDialogOpen ||
-          packagesOpen ||
-          Boolean(activeConflict),
-        isTitleEditing,
-        isTextInputFocused: isTextInput,
-      });
-
-      if (matched) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    activeDocKind,
-    commandRegistry,
-    drawerOpen,
-    connectionOpen,
-    shortcutsOpen,
-    discardDialogOpen,
-    packagesOpen,
-    activeConflict,
-    isTitleEditing,
-  ]);
-
-  const handleEditorShortcut = useCallback(
-    (commandId: CommandId) => {
-      commandRegistry.executeById(commandId, {
-        activeCellId: activeCellIdRef.current,
-        activeCellState: 'EDITING',
-        isModalOpen:
-          drawerOpen ||
-          connectionOpen ||
-          shortcutsOpen ||
-          discardDialogOpen ||
-          packagesOpen ||
-          Boolean(activeConflict),
-        isTitleEditing,
-        isTextInputFocused: false,
-      });
-    },
-    [
-      commandRegistry,
-      drawerOpen,
-      connectionOpen,
-      shortcutsOpen,
-      discardDialogOpen,
-      packagesOpen,
-      activeConflict,
-      isTitleEditing,
-    ]
-  );
+    handleForceSync,
+  });
 
   // Notebook switching, creation, renaming
   const handleSelectNotebook = useCallback(
@@ -1602,16 +1054,30 @@ export function App() {
 
   const handleKeepLocalConflict = useCallback(
     async (conflict: SyncConflict) => {
+      if (conflict.docKind === 'md') {
+        await syncEngine.resolveReactiveConflictKeepLocal(conflict.path, conflict.target);
+        setActiveConflict(null);
+        await reactive.reloadReactiveDocFromStorage(conflict.path);
+        showSnackbar('Conflicto resuelto: versión local conservada', 'success');
+        return;
+      }
       await syncEngine.resolveConflictKeepLocal(conflict.path, conflict.target);
       setActiveConflict(null);
       await refreshLocalList();
       showSnackbar('Conflicto resuelto: versión local conservada', 'success');
     },
-    [syncEngine, refreshLocalList, showSnackbar]
+    [syncEngine, refreshLocalList, reactive, showSnackbar]
   );
 
   const handleUseRemoteConflict = useCallback(
     async (conflict: SyncConflict) => {
+      if (conflict.docKind === 'md') {
+        await syncEngine.resolveReactiveConflictUseRemote(conflict.path, conflict.target);
+        setActiveConflict(null);
+        await reactive.reloadReactiveDocFromStorage(conflict.path);
+        showSnackbar('Conflicto resuelto: versión remota aplicada', 'success');
+        return;
+      }
       const remoteDoc = await syncEngine.resolveConflictUseRemote(
         conflict.path,
         conflict.target
@@ -1625,11 +1091,21 @@ export function App() {
       await refreshLocalList();
       showSnackbar('Conflicto resuelto: versión remota aplicada', 'success');
     },
-    [syncEngine, refreshLocalList, showSnackbar]
+    [syncEngine, refreshLocalList, reactive, showSnackbar]
   );
 
   const handleSaveCopyConflict = useCallback(
     async (conflict: SyncConflict) => {
+      if (conflict.docKind === 'md') {
+        const { copyPath } = await syncEngine.resolveReactiveConflictSaveCopy(
+          conflict.path,
+          conflict.target
+        );
+        setActiveConflict(null);
+        await reactive.reloadReactiveDocFromStorage(conflict.path);
+        showSnackbar(`Copia guardada en ${copyPath}`, 'success');
+        return;
+      }
       const { copyPath, remoteNotebook } = await syncEngine.resolveConflictSaveCopy(
         conflict.path,
         conflict.target
@@ -1643,14 +1119,14 @@ export function App() {
       await refreshLocalList();
       showSnackbar(`Copia guardada en ${copyPath}`, 'success');
     },
-    [syncEngine, refreshLocalList, showSnackbar]
+    [syncEngine, refreshLocalList, reactive, showSnackbar]
   );
 
   const handleReconnect = useCallback(
     async (nextSettings: ConnectionSettings): Promise<ConnectionTestResult> => {
       setSettings(nextSettings);
       await storage.saveSettings(nextSettings);
-      kernelIdRef.current = null;
+      resetJupyterKernelRef();
       gateway.disconnectWebSocket();
       gateway.configure(nextSettings.serverUrl, nextSettings.token);
 
@@ -1916,229 +1392,56 @@ export function App() {
     ]
   );
 
-  const folderOpsDeps = useMemo(
-    () => ({
-      storage,
-      gateway,
-      cloudProvider,
-      syncEngine,
-    }),
-    [storage, gateway, cloudProvider, syncEngine]
-  );
+  const {
+    handleCreateFolder,
+    handleRenameFolder,
+    handleMoveFolder,
+    handleMoveNotebook,
+    handleDeleteFolder,
+  } = useFolderHandlers({
+    storage,
+    gateway,
+    cloudProvider,
+    syncEngine,
+    localFolders,
+    localNotebooks,
+    remoteItems,
+    cloudItems,
+    discoveredFolders,
+    activeDirPath,
+    settings,
+    currentPathRef,
+    dirtyBufferRef,
+    setCurrentPath,
+    setNotebook,
+    setHasUnsavedChanges,
+    setActiveCellId,
+    setEditingCellId,
+    setSettings,
+    setDiscoveredFolders,
+    recordDiscoveredFolders,
+    refreshLocalList,
+    refreshReactiveDocs: reactive.refreshReactiveDocs,
+    browseDirectory,
+    collectKnownPaths,
+    showSnackbar,
+  });
 
-  const getKnownDirPaths = useCallback(
-    () =>
-      collectKnownFolders({
-        localFolders,
-        localNotebooks,
-        remoteItems,
-        cloudItems,
-        extraFolderPaths: discoveredFolders,
-      }),
-    [localFolders, localNotebooks, remoteItems, cloudItems, discoveredFolders]
-  );
-
-  const handleCreateFolder = useCallback(
-    async (name: string, parentDir: string) => {
-      const res = await createFolderOp(folderOpsDeps, {
-        parentDir,
-        name,
-        existingDirPaths: getKnownDirPaths(),
-      });
-      if (!res.ok) {
-        showSnackbar(res.error ?? 'No se pudo crear la carpeta', 'error');
+  const handleSelectSearchHit = useCallback(
+    async (hit: SearchHit) => {
+      if (hit.docKind === 'md') {
+        await reactive.selectReactiveDoc(hit.path);
         return;
       }
-      if (res.path) {
-        recordDiscoveredFolders([res.path]);
+      if (hit.path !== currentPathRef.current || activeDocKind !== 'ipynb') {
+        await handleSelectNotebook(hit.path, 'auto');
       }
-      await refreshLocalList();
-      void browseDirectory(activeDirPath);
-      showSnackbar(`Carpeta creada: ${res.path}`, 'success');
-    },
-    [
-      folderOpsDeps,
-      getKnownDirPaths,
-      recordDiscoveredFolders,
-      refreshLocalList,
-      browseDirectory,
-      activeDirPath,
-      showSnackbar,
-    ]
-  );
-
-  const handleRenameFolder = useCallback(
-    async (oldPath: string, newName: string) => {
-      const res = await renameFolderOp(folderOpsDeps, {
-        oldPath,
-        newName,
-        currentNotebookPath: currentPathRef.current,
-        activeDirPath,
-        existingDirPaths: getKnownDirPaths(),
-      });
-      if (!res.ok) {
-        showSnackbar(res.error ?? 'No se pudo renombrar la carpeta', 'error');
-        return;
-      }
-      if (!res.changed) return;
-
-      if (res.currentNotebookPath !== currentPathRef.current) {
-        setCurrentPath(res.currentNotebookPath);
-        const nextSettings = { ...settings, lastOpenedPath: res.currentNotebookPath };
-        setSettings(nextSettings);
-        await storage.saveSettings(nextSettings);
-      }
-      if (res.newPath) {
-        setDiscoveredFolders((prev) =>
-          prev.filter((d) => d !== res.oldPath && !d.startsWith(`${res.oldPath}/`))
-        );
-        recordDiscoveredFolders([res.newPath]);
-      }
-      await refreshLocalList();
-      void browseDirectory(res.activeDirPath);
-      showSnackbar(`Carpeta renombrada a ${res.newPath}`, 'success');
-    },
-    [
-      folderOpsDeps,
-      activeDirPath,
-      getKnownDirPaths,
-      settings,
-      storage,
-      recordDiscoveredFolders,
-      refreshLocalList,
-      browseDirectory,
-      showSnackbar,
-    ]
-  );
-
-  const handleMoveFolder = useCallback(
-    async (oldPath: string, targetParentDir: string) => {
-      const res = await moveFolderOp(folderOpsDeps, {
-        oldPath,
-        targetParentDir,
-        currentNotebookPath: currentPathRef.current,
-        activeDirPath,
-        existingDirPaths: getKnownDirPaths(),
-      });
-      if (!res.ok) {
-        showSnackbar(res.error ?? 'No se pudo mover la carpeta', 'error');
-        return;
-      }
-      if (!res.changed) return;
-
-      if (res.currentNotebookPath !== currentPathRef.current) {
-        setCurrentPath(res.currentNotebookPath);
-        const nextSettings = { ...settings, lastOpenedPath: res.currentNotebookPath };
-        setSettings(nextSettings);
-        await storage.saveSettings(nextSettings);
-      }
-      if (res.newPath) {
-        setDiscoveredFolders((prev) =>
-          prev.filter((d) => d !== res.oldPath && !d.startsWith(`${res.oldPath}/`))
-        );
-        recordDiscoveredFolders([res.newPath]);
-      }
-      await refreshLocalList();
-      void browseDirectory(res.activeDirPath);
-      showSnackbar(`Carpeta movida a ${res.newPath}`, 'success');
-    },
-    [
-      folderOpsDeps,
-      activeDirPath,
-      getKnownDirPaths,
-      settings,
-      storage,
-      recordDiscoveredFolders,
-      refreshLocalList,
-      browseDirectory,
-      showSnackbar,
-    ]
-  );
-
-  const handleMoveNotebook = useCallback(
-    async (oldPath: string, targetDir: string) => {
-      const known = await collectKnownPaths();
-      const res = await moveNotebookOp(folderOpsDeps, {
-        oldPath,
-        targetDir,
-        currentNotebookPath: currentPathRef.current,
-        existingPaths: known,
-      });
-      if (!res.ok) {
-        showSnackbar(res.error ?? 'No se pudo mover el apunte', 'error');
-        return;
-      }
-      if (!res.changed) return;
-
-      if (res.currentNotebookPath !== currentPathRef.current) {
-        setCurrentPath(res.currentNotebookPath);
-        const nextSettings = { ...settings, lastOpenedPath: res.currentNotebookPath };
-        setSettings(nextSettings);
-        await storage.saveSettings(nextSettings);
-      }
-      await refreshLocalList();
-      void browseDirectory(activeDirPath);
-      showSnackbar(`Apunte movido a ${res.newPath}`, 'success');
-    },
-    [
-      collectKnownPaths,
-      folderOpsDeps,
-      settings,
-      storage,
-      refreshLocalList,
-      browseDirectory,
-      activeDirPath,
-      showSnackbar,
-    ]
-  );
-
-  const handleDeleteFolder = useCallback(
-    async (dirPath: string, scope: DeleteNotebookScope) => {
-      const res = await deleteFolderOp(folderOpsDeps, {
-        dirPath,
-        scope,
-        currentNotebookPath: currentPathRef.current,
-        activeDirPath,
-      });
-      if (!res.ok) {
-        showSnackbar(res.error ?? 'No se pudo eliminar la carpeta', 'error');
-        return;
-      }
-
-      if (res.switchedNotebook) {
-        dirtyBufferRef.current = null;
-        setCurrentPath(res.switchedNotebook.path);
-        setNotebook(res.switchedNotebook.draftNotebook ?? res.switchedNotebook.notebook);
-        setHasUnsavedChanges(Boolean(res.switchedNotebook.draftNotebook));
-        setActiveCellId(
-          (res.switchedNotebook.draftNotebook ?? res.switchedNotebook.notebook).cells[0]?.id ?? null
-        );
+      if (hit.cellId) {
         setEditingCellId(null);
-        const nextSettings = { ...settings, lastOpenedPath: res.switchedNotebook.path };
-        setSettings(nextSettings);
-        await storage.saveSettings(nextSettings);
+        setActiveCellId(hit.cellId);
       }
-
-      setDiscoveredFolders((prev) =>
-        prev.filter((d) => d !== res.dirPath && !d.startsWith(`${res.dirPath}/`))
-      );
-      await refreshLocalList();
-      void browseDirectory(res.activeDirPath);
-      showSnackbar(
-        scope === 'local_only'
-          ? `Copia local de carpeta quitada: ${res.dirPath}`
-          : `Carpeta eliminada: ${res.dirPath}`
-      );
     },
-    [
-      folderOpsDeps,
-      activeDirPath,
-      settings,
-      storage,
-      refreshLocalList,
-      browseDirectory,
-      showSnackbar,
-    ]
+    [activeDocKind, handleSelectNotebook, reactive]
   );
 
   return (
@@ -2152,6 +1455,7 @@ export function App() {
         syncStatus={syncStatus}
         cloudSyncStatus={cloudSyncStatus}
         hasUnsavedChanges={activeDocKind === 'ipynb' && hasUnsavedChanges}
+        runtimeMode={runtimeMode}
         kernelState={kernelState}
         kernelSpecs={kernelSpecs}
         activeKernelName={selectedKernelName}
@@ -2161,12 +1465,14 @@ export function App() {
           void browseDirectory(activeDirPath);
           void reactive.refreshCloudReactiveFiles();
         }}
+        onOpenSearch={() => setSearchOpen(true)}
         onRenameTitle={
           activeDocKind === 'md'
             ? (nextTitle) => void reactive.renameReactiveDoc(nextTitle)
             : handleRenameTitle
         }
         onTitleEditingChange={setIsTitleEditing}
+        onSwitchRuntimeMode={(mode) => void handleSwitchRuntimeMode(mode)}
         onStartKernel={handleStartKernel}
         onInterruptKernel={handleInterruptKernel}
         onRestartKernel={handleRestartKernel}
@@ -2183,23 +1489,31 @@ export function App() {
       />
 
       {activeDocKind === 'md' ? (
-        <ReactiveDocWorkspace
-          docPath={reactive.currentReactivePath}
-          content={reactive.reactiveContent}
-          isDark={isDark}
-          cachedPythonOutputs={reactive.currentPythonCache}
-          cloudEnabled={Boolean(settings.cloud?.enabled)}
-          pendingCloudSync={reactive.currentPendingCloud}
-          cloudSyncBusy={reactive.cloudSyncBusy}
-          onChangeContent={reactive.handleChangeReactiveContent}
-          onCachePythonOutput={(key, entry) => void reactive.savePythonOutputCache(key, entry)}
-          onSyncCloud={() => void reactive.syncCurrentReactiveToCloud()}
-          onStatusChange={reactive.setReactiveStatus}
-          onOpenShortcuts={() => setShortcutsOpen(true)}
-          onForceSave={() => void reactive.forceSaveReactiveDoc()}
-          onExecutePython={executeReactivePython}
-          onInstallModule={(mod) => handleInstallModule(mod, '')}
-        />
+        <Suspense
+          fallback={
+            <div className="pt-24 px-4 text-center text-sm text-on-surface-variant">
+              Cargando motor de cálculo reactivo...
+            </div>
+          }
+        >
+          <ReactiveDocWorkspace
+            docPath={reactive.currentReactivePath}
+            content={reactive.reactiveContent}
+            isDark={isDark}
+            cachedPythonOutputs={reactive.currentPythonCache}
+            cloudEnabled={Boolean(settings.cloud?.enabled)}
+            pendingCloudSync={reactive.currentPendingCloud}
+            cloudSyncBusy={reactive.cloudSyncBusy}
+            onChangeContent={reactive.handleChangeReactiveContent}
+            onCachePythonOutput={(key, entry) => void reactive.savePythonOutputCache(key, entry)}
+            onSyncCloud={() => void reactive.syncCurrentReactiveToCloud()}
+            onStatusChange={reactive.setReactiveStatus}
+            onOpenShortcuts={() => setShortcutsOpen(true)}
+            onForceSave={() => void reactive.forceSaveReactiveDoc()}
+            onExecutePython={executeReactivePython}
+            onInstallModule={(mod) => handleInstallModule(mod, '')}
+          />
+        </Suspense>
       ) : (
         <>
           <NotebookView
@@ -2340,6 +1654,14 @@ export function App() {
         open={shortcutsOpen}
         commands={commandsList}
         onClose={() => setShortcutsOpen(false)}
+      />
+
+      <GlobalSearchModal
+        open={searchOpen}
+        localNotebooks={localNotebooks}
+        reactiveDocs={reactive.reactiveDocs}
+        onClose={() => setSearchOpen(false)}
+        onSelectHit={(hit) => void handleSelectSearchHit(hit)}
       />
 
       <Snackbar message={snackbar} onDismiss={() => setSnackbar(null)} />

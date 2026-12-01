@@ -1,22 +1,61 @@
 # NoteLab M3
 
-**NoteLab M3** es una Progressive Web App (PWA) liviana y ultrarrápida diseñada con **Material Design 3 (M3)** como cliente frontal para **Jupyter Server en Termux (Android)**, optimizada específicamente para **tomar apuntes técnicos en clase en pantalla completa con un teléfono Android y teclado físico externo**.
+**NoteLab M3** es una Progressive Web App (PWA) *Local-First* construida con **Material Design 3 (M3)** para tomar apuntes científicos, elaborar memorias técnicas de cálculo y ejecutar Python desde **Android (con teclado físico)** o escritorio, 100% utilizable sin conexión.
 
 ---
 
-## Características principales
+## Dos modos de trabajo integrados
 
-- **Layout Zen de columna única (`100vw`):** sin barras laterales fijas ni menús densos; *Top App Bar* compacta con `hide-on-scroll`, *M3 Modal Navigation Drawer*, *M3 Assist Chip* para el estado del Kernel Python y *Status Badge* de sincronización.
-- **Renderizado científico 100% offline:** Markdown + tablas GFM + ecuaciones **KaTeX** (`$...$` / `$$...$$` con scroll horizontal suave) + bloques monoespaciados estrictos (`JetBrains Mono`, `white-space: pre`, `overflow-x: auto`) para diagramas ASCII sin roturas.
-- **Edición ágil con CodeMirror 6:** autoajustable en altura, resaltado de Markdown y Python, y atajos integrados para teclado físico en Android.
-- **Arquitectura Local-First con Outbox Sync (`IndexedDB`):** ninguna escritura depende de la red. Si Android suspende Termux en segundo plano, los apuntes quedan en IndexedDB (`pendingSync: true`) y se sincronizan automáticamente mediante reintentos exponenciales o al recuperar foco (`visibilitychange` / `online`).
-- **Motor Python en vivo (`nbformat v4`):** ejecución ordenada vía WebSocket (`shell` / `iopub`) con soporte para `stdout`/`stderr`, gráficos `image/png` y `image/svg+xml`, tablas HTML, trazas de error limpias y modo *Progressive Output Disclosure* (`Ctrl + H`).
+### 1. Notebooks Jupyter (`.ipynb`, estándar `nbformat v4`)
+- **Layout Zen de columna única (`100vw`):** sin barras laterales fijas; *Top App Bar* compacta con `hide-on-scroll`, *M3 Modal Navigation Drawer*, selector de kernel y *Status Badge* de sincronización.
+- **Renderizado científico offline:** Markdown GFM, ecuaciones **KaTeX**, diagramas **Mermaid**, fotos del pizarrón embebidas como `attachment:` y bloques monoespaciados estrictos (`JetBrains Mono`).
+- **Edición con CodeMirror 6:** autoajustable, atajos pensados para Android (sin depender de `Esc`), *Progressive Output Disclosure* (`Ctrl + H`) y soporte para `input()` interactivo (`stdin`).
+- **Gestor de paquetes Python integrado:** detecta automáticamente `ModuleNotFoundError` y ofrece instalar el paquete con `pip` en un clic.
+
+### 2. Documentos Técnicos Reactivos (`.md` en texto plano)
+Un híbrido entre **Mathcad/Calcpad, Observable y Markdown puro** versionable en Git:
+- **Bloques `calc` con unidades físicas y monetarias:** motor DAG incremental con orden topológico, detección de ciclos, conversión explícita (`P = V * I * fp -> kW`), declaraciones `@unidad` (`@unidad ARS = 1/1200 USD`) y modos `@formula` / `@resultado` / `@oculto`.
+- **Tablas calculadas (`@tabla:` y `@col`):** columnas derivadas por fila y agregaciones (`sum(materiales.Total)`).
+- **Controles inline interactivos:** `[V: 220 V | input]`, `[I: 4.5 A | slider 0.5..20 step=0.5]`, `[fp: 0.92 | select 0.8, 0.85, 0.92, 1.0]`.
+- **Visualización paramétrica:** interpolación `{{var}}` en prosa, ecuaciones KaTeX, diagramas `mermaid`, bloques `plot` y gráficos `svg` sanitizados con **DOMPurify**.
+- **Puente Reactivo a Python (` ```python `):** inyecta automáticamente todas las variables escalares, `unidades` y tablas `@tabla:` (como `pandas.DataFrame`) al kernel Python, con caché local estable (`id=...` o hash de código).
+- **Modo Autor / Entregable y Exportación $\LaTeX$:** descarga directa de `.tex` listo para compilar (y paquete `.zip` con figuras).
+
+---
+
+## Arquitectura *Local-First* y Sincronización
+
+- **Almacenamiento en IndexedDB (`idb`):** buffer de borradores locales + cola persistente `outbox_v2` con *exponential backoff* y re-sincronización al volver online o recuperar foco (`visibilitychange`).
+- **Dos destinos remotos opcionales e independientes:**
+  1. **Jupyter Server (Termux / Linux / macOS):** sincronización de notebooks `.ipynb`, notas `.md`, carpetas y ejecución nativa de Python por WebSocket.
+  2. **GitHub Cloud Sync:** sincronización directa contra cualquier repositorio privado o público usando un PAT (*Fine-grained* o *Classic*), con resolución de conflictos en 3 vías (*Conservar local / Usar remoto / Guardar copia*).
+- **Seguridad:** sanitización de salidas HTML (`text/html`) y bloques `svg` mediante **DOMPurify**.
+
+---
+
+## Instalación rápida de Jupyter en Termux / Linux / macOS
+
+Usa el instalador todo-en-uno [`scripts/install_notelab.sh`](scripts/install_notelab.sh), que crea un `venv` aislado (compatible con PEP 668), genera un token persistente, configura CORS, instala el comando `notelab` y crea el acceso directo para **Termux:Widget**:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/FedericoCAlonso/notelab-m3/main/scripts/install_notelab.sh | bash
+```
+
+Luego inicia y abre la PWA conectada automáticamente vía *deep link*:
+
+```bash
+notelab
+```
+
+Comandos auxiliares del lanzador: `notelab status`, `notelab stop`, `notelab logs`, `notelab url`.
+
+*(Para configuración manual sobre un Jupyter existente también sigue disponible [`scripts/configure_jupyter_termux.sh`](scripts/configure_jupyter_termux.sh)).*
 
 ---
 
 ## Atajos de teclado (optimizados para Android)
 
-> Chrome en Android intercepta `Esc` como botón Atrás, por lo que **nunca se depende exclusivamente de `Esc`** para salir de edición.
+> Chrome en Android intercepta `Esc` como botón Atrás, por lo que **nunca se depende exclusivamente de `Esc`**.
 
 | Atajo                                        | Acción                                                                 |
 |:-------------------------------------------- |:---------------------------------------------------------------------- |
@@ -27,56 +66,9 @@
 | `Ctrl + B`                                   | Insertar nueva celda debajo                                            |
 | `Ctrl + M`                                   | Alternar tipo de celda (`markdown` ↔ `code`)                           |
 | `Ctrl + H`                                   | Ocultar/mostrar código fuente Python (*Progressive Output Disclosure*) |
-| `Ctrl + S`                                   | Forzar sincronización inmediata con Jupyter Server                     |
-| `Ctrl + /`                                   | Abrir guía rápida de atajos y configuración de Termux                  |
-
----
-
-## Configuración de Jupyter Server en Termux (Android)
-
-1. Instala Jupyter dentro de Termux:
-   
-   ```bash
-   pkg update && pkg install python
-   pip install jupyterlab ipykernel
-   ```
-
-2. Ejecuta el script incluido en este repositorio [`scripts/configure_jupyter_termux.sh`](scripts/configure_jupyter_termux.sh) pasando el origen de tu PWA en GitHub Pages:
-   
-   ```bash
-   curl -fsSL https://raw.githubusercontent.com/FedericoCAlonso/notelab-m3/main/scripts/configure_jupyter_termux.sh | bash -s -- "https://FedericoCAlonso.github.io"
-   ```
-   
-   *(O si clonaste el repo localmente: `bash scripts/configure_jupyter_termux.sh https://FedericoCAlonso.github.io`)*
-   
-   Este script configura `~/.jupyter/jupyter_server_config.py` y `~/.jupyter/jupyter_notebook_config.py` con:
-   
-   ```python
-   c.ServerApp.allow_origin = 'https://FedericoCAlonso.github.io'
-   c.ServerApp.allow_credentials = True
-   c.ServerApp.disable_check_xsrf = True
-   c.ServerApp.ip = '127.0.0.1'
-   c.ServerApp.port = 8888
-   ```
-
-3. Inicia Jupyter en Termux:
-   
-   ```bash
-   jupyter server --no-browser
-   ```
-   
-   Copia el `token=...` mostrado en consola y pégalo en el diálogo **Conexión Termux / Token** dentro de NoteLab M3.
-
----
-
-## Arquitectura en `src/`
-
-- `src/types/nbformat.ts` — Modelo estricto `nbformat v4` y normalización/serialización compatible con JupyterLab, VS Code y Colab.
-- `src/services/jupyter/JupyterGateway.ts` — *Adapter / Gateway Pattern* sobre `/api/contents` y `/api/kernels` + WebSocket (`shell` / `iopub`).
-- `src/services/storage/NotebookDB.ts` — Almacenamiento persistente en IndexedDB (`idb`) para notebooks, cola Outbox y configuración.
-- `src/services/sync/SyncEngine.ts` — Motor *Local-First* con debounce (800ms), reintentos exponenciales y re-sincronización al recuperar conectividad/foco.
-- `src/state/machines.ts` — *Finite State Machines* para Celdas (`VIEWING | EDITING | QUEUED | RUNNING | ERROR`), Kernel (`DISCONNECTED | CONNECTING | IDLE | BUSY | DEAD`) y cola FIFO de ejecución.
-- `src/commands/CommandRegistry.ts` — *Command Pattern* y registro centralizado de atajos desacoplado de la UI.
+| `Ctrl + S`                                   | Guardar y sincronizar inmediatamente                                   |
+| `Ctrl + K`                                   | Búsqueda global offline en apuntes `.ipynb` y notas `.md`              |
+| `Ctrl + /`                                   | Abrir guía rápida de atajos                                            |
 
 ---
 
@@ -85,5 +77,6 @@
 ```bash
 npm install
 npm test
+npm run lint
 npm run build
 ```

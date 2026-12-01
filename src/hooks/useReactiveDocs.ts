@@ -6,6 +6,7 @@ import {
 } from '../data/welcomeReactiveDoc';
 import { CloudRemoteItem } from '../services/cloud/CloudSyncProvider';
 import { GitHubContentsProvider } from '../services/cloud/GitHubContentsProvider';
+import { SyncEngine } from '../services/sync/SyncEngine';
 import {
   downloadReactiveMarkdown,
   ensureMarkdownExtension,
@@ -18,10 +19,36 @@ import {
   StoredReactiveDocRecord,
 } from '../services/storage/NotebookDB';
 import { ReactiveStatusSummary } from '../components/reactive/ReactiveDocWorkspace';
+import { parseReactiveDocument } from '../engine/parser/documentParser';
+import { CodeBlock } from '../engine/parser/types';
+import {
+  buildPythonBlockCacheKeys,
+  isPythonCodeLanguage,
+} from '../engine/python/reactivePythonBridge';
+
+function pruneOrphanPythonCache(
+  content: string,
+  cache?: Record<string, CachedPythonBlockOutput>
+): Record<string, CachedPythonBlockOutput> | undefined {
+  if (!cache || Object.keys(cache).length === 0) return cache;
+  const ast = parseReactiveDocument(content);
+  const pyBlocks = ast.blocks.filter(
+    (b): b is CodeBlock => b.kind === 'code' && isPythonCodeLanguage(b.language)
+  );
+  const activeKeys = new Set(buildPythonBlockCacheKeys(pyBlocks).values());
+  const pruned: Record<string, CachedPythonBlockOutput> = {};
+  for (const [k, v] of Object.entries(cache)) {
+    if (activeKeys.has(k)) {
+      pruned[k] = v;
+    }
+  }
+  return pruned;
+}
 
 interface UseReactiveDocsOptions {
   storage: IndexedDBNotebookStorage;
   cloudProvider?: GitHubContentsProvider | null;
+  syncEngine?: SyncEngine | null;
   cloudEnabled?: boolean;
   onNotify: (message: string, tone?: 'info' | 'success' | 'error') => void;
   onActivateReactiveMode: () => void;
@@ -30,6 +57,7 @@ interface UseReactiveDocsOptions {
 export function useReactiveDocs({
   storage,
   cloudProvider = null,
+  syncEngine = null,
   cloudEnabled = false,
   onNotify,
   onActivateReactiveMode,
@@ -108,6 +136,7 @@ export function useReactiveDocs({
       const pendingCloudSync = markPendingCloud
         ? Boolean(cloudEnabledRef.current)
         : Boolean(existing?.pendingCloudSync);
+      const prunedCache = pruneOrphanPythonCache(contentToSave, existing?.pythonOutputCache);
       await storage.putReactiveDoc({
         path: pathToSave,
         content: contentToSave,
@@ -116,10 +145,13 @@ export function useReactiveDocs({
         cloudSha: existing?.cloudSha ?? null,
         cloudSyncedAt: existing?.cloudSyncedAt ?? null,
         pendingCloudSync,
-        pythonOutputCache: existing?.pythonOutputCache,
+        pythonOutputCache: prunedCache,
       });
       if (pathToSave === currentPathRef.current) {
         setCurrentPendingCloud(pendingCloudSync);
+        if (prunedCache) {
+          setCurrentPythonCache(prunedCache);
+        }
       }
       await refreshReactiveDocs();
     },
@@ -156,10 +188,15 @@ export function useReactiveDocs({
       const pathAtEdit = currentPathRef.current;
       if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
       saveTimerRef.current = setTimeout(() => {
-        void persistCurrentDoc(pathAtEdit, nextContent, true);
+        void (async () => {
+          await persistCurrentDoc(pathAtEdit, nextContent, true);
+          if (syncEngine) {
+            await syncEngine.scheduleReactiveSave(pathAtEdit, nextContent);
+          }
+        })();
       }, 300);
     },
-    [persistCurrentDoc]
+    [persistCurrentDoc, syncEngine]
   );
 
   const refreshCloudReactiveFiles = useCallback(async () => {
@@ -186,6 +223,38 @@ export function useReactiveDocs({
       saveTimerRef.current = null;
     }
     await persistCurrentDoc(targetPath, currentText, true);
+
+    if (syncEngine) {
+      setCloudSyncBusy(true);
+      try {
+        const res = await syncEngine.forceSyncReactiveDoc(targetPath, currentText);
+        const updated = await storage.getReactiveDoc(targetPath);
+        if (updated && targetPath === currentPathRef.current) {
+          setCurrentPendingCloud(Boolean(updated.pendingCloudSync));
+        }
+        await refreshReactiveDocs();
+        if (cloudEnabled && cloudProvider?.isConfigured()) {
+          void refreshCloudReactiveFiles();
+        }
+        if (res.conflict) {
+          onNotify(`Conflicto detectado en ${targetPath}`, 'error');
+        } else if (res.ok) {
+          onNotify(
+            cloudEnabled && cloudProvider?.isConfigured()
+              ? `Sincronizado: ${targetPath}`
+              : `Guardado: ${targetPath}`,
+            'success'
+          );
+        } else if (res.offline) {
+          onNotify(`Guardado localmente (pendiente de sincronizar): ${targetPath}`, 'info');
+        } else if (res.error) {
+          onNotify(`Guardado local · ${res.error}`, 'error');
+        }
+      } finally {
+        setCloudSyncBusy(false);
+      }
+      return;
+    }
 
     if (!cloudProvider || !cloudEnabled || !cloudProvider.isConfigured()) {
       onNotify(`Guardado localmente: ${targetPath}`, 'success');
@@ -222,6 +291,7 @@ export function useReactiveDocs({
       setCloudSyncBusy(false);
     }
   }, [
+    syncEngine,
     cloudProvider,
     cloudEnabled,
     storage,
@@ -230,6 +300,20 @@ export function useReactiveDocs({
     refreshCloudReactiveFiles,
     onNotify,
   ]);
+
+  const reloadReactiveDocFromStorage = useCallback(
+    async (targetPath?: string) => {
+      const pathToLoad = targetPath ?? currentPathRef.current;
+      const rec = await storage.getReactiveDoc(pathToLoad);
+      if (rec && pathToLoad === currentPathRef.current) {
+        setReactiveContent(rec.content);
+        setCurrentPythonCache(rec.pythonOutputCache ?? {});
+        setCurrentPendingCloud(Boolean(rec.pendingCloudSync));
+      }
+      await refreshReactiveDocs();
+    },
+    [storage, refreshReactiveDocs]
+  );
 
   const forceSaveReactiveDoc = useCallback(async () => {
     await syncCurrentReactiveToCloud();
@@ -445,6 +529,8 @@ export function useReactiveDocs({
     savePythonOutputCache,
     forceSaveReactiveDoc,
     syncCurrentReactiveToCloud,
+    reloadReactiveDocFromStorage,
+    refreshReactiveDocs,
     refreshCloudReactiveFiles,
     openCloudReactiveDoc,
     selectReactiveDoc,

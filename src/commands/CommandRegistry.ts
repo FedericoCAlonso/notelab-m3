@@ -10,6 +10,7 @@ export type CommandId =
   | 'cell.toggleType'
   | 'cell.toggleHideSource'
   | 'notebook.forceSync'
+  | 'app.globalSearch'
   | 'app.openShortcuts';
 
 export interface CommandContext {
@@ -109,7 +110,11 @@ export class CommandRegistry {
     }
 
     for (const cmd of this.commands.values()) {
-      if (ctx.isModalOpen && cmd.id !== 'app.openShortcuts') {
+      if (
+        ctx.isModalOpen &&
+        cmd.id !== 'app.openShortcuts' &&
+        cmd.id !== 'app.globalSearch'
+      ) {
         continue;
       }
 

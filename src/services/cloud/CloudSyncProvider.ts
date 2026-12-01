@@ -75,4 +75,12 @@ export interface ICloudSyncProvider {
   ): Promise<Array<{ oldPath: string; newPath: string; newSha: string }>>;
   deleteDirectory?(dirPath: string): Promise<void>;
   list(dirPath?: string): Promise<CloudRemoteItem[]>;
+  listMarkdownFiles?(): Promise<CloudRemoteItem[]>;
+  pullTextFile?(path: string): Promise<{ content: string; sha: string }>;
+  pushTextFile?(
+    path: string,
+    content: string,
+    expectedSha?: string | null,
+    commitMessage?: string
+  ): Promise<{ sha: string }>;
 }

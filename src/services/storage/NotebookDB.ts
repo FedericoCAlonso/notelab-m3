@@ -36,10 +36,14 @@ export interface CachedPythonBlockOutput {
 }
 
 export interface StoredReactiveDocRecord {
-  path: string; // e.g. "memoria-electrica.md"
+  path: string; // e.g. "memoria-electrica.md" or "fisica/practica1.md"
   content: string; // pure plain-text extended Markdown
   updatedAt: number;
   createdAt: number;
+  syncedAt?: number | null;
+  pendingSync?: boolean;
+  isLocalOnly?: boolean;
+  serverLastModified?: string | null;
   cloudSha?: string | null;
   cloudSyncedAt?: number | null;
   pendingCloudSync?: boolean;
@@ -50,6 +54,7 @@ export interface StoredReactiveDocRecord {
 export interface OutboxItem {
   id?: string;
   target?: SyncTarget;
+  docKind?: 'ipynb' | 'md';
   path: string;
   action: 'save' | 'create';
   createdAt: number;

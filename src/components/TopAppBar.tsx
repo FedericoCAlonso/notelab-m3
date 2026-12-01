@@ -14,13 +14,17 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Square,
   Power,
   Play,
+  Globe,
+  Server,
 } from 'lucide-react';
 import { SyncStatus } from '../types/nbformat';
 import { KernelState } from '../state/machines';
 import { KernelSpecInfo } from '../services/jupyter/JupyterGateway';
+import { PythonRuntimeMode } from '../services/python/PyodideRuntime';
 import { ReactiveStatusSummary } from './reactive/ReactiveDocWorkspace';
 
 interface TopAppBarProps {
@@ -30,12 +34,15 @@ interface TopAppBarProps {
   syncStatus: SyncStatus;
   cloudSyncStatus?: SyncStatus | null;
   hasUnsavedChanges?: boolean;
+  runtimeMode?: PythonRuntimeMode;
   kernelState: KernelState;
   kernelSpecs?: KernelSpecInfo[];
   activeKernelName?: string;
   onOpenDrawer: () => void;
+  onOpenSearch?: () => void;
   onRenameTitle: (newTitle: string) => void;
   onTitleEditingChange: (editing: boolean) => void;
+  onSwitchRuntimeMode?: (mode: PythonRuntimeMode) => void;
   onStartKernel: () => void;
   onInterruptKernel: () => void;
   onRestartKernel: () => void;
@@ -54,12 +61,15 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
   syncStatus,
   cloudSyncStatus = null,
   hasUnsavedChanges = false,
+  runtimeMode = 'jupyter',
   kernelState,
   kernelSpecs = [],
   activeKernelName = 'python3',
   onOpenDrawer,
+  onOpenSearch,
   onRenameTitle,
   onTitleEditingChange,
+  onSwitchRuntimeMode,
   onStartKernel,
   onInterruptKernel,
   onRestartKernel,
@@ -305,8 +315,19 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
           )}
         </div>
 
-        {/* Right: Reactive Chip (.md) + Jupyter Sync (.ipynb) + Kernel Assist Chip (when .ipynb or .md has python blocks) */}
+        {/* Right: Global Search + Reactive Chip (.md) + Jupyter Sync (.ipynb) + Kernel Assist Chip */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {onOpenSearch && (
+            <button
+              type="button"
+              onClick={onOpenSearch}
+              title="Búsqueda global offline (Ctrl+K)"
+              aria-label="Buscar en apuntes"
+              className="w-8 h-8 rounded-full flex items-center justify-center text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors"
+            >
+              <Search className="w-4 h-4" />
+            </button>
+          )}
           {activeDocKind === 'md' ? (
             <span
               className={`inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border text-xs font-medium ${
@@ -397,11 +418,50 @@ export const TopAppBar: React.FC<TopAppBarProps> = ({
             >
               <Cpu className="w-3.5 h-3.5 shrink-0" />
               <span className={`w-2 h-2 rounded-full shrink-0 ${kernelChip.dotCls}`} />
-              <span>{kernelChip.label}</span>
+              <span>{runtimeMode === 'pyodide' ? `WASM · ${kernelChip.label}` : kernelChip.label}</span>
             </button>
 
             {kernelMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-56 rounded-2xl bg-surface-container-high border border-outline-variant shadow-lg py-1.5 z-50">
+              <div className="absolute right-0 mt-1.5 w-60 rounded-2xl bg-surface-container-high border border-outline-variant shadow-lg py-1.5 z-50">
+                {onSwitchRuntimeMode && (
+                  <div className="px-2.5 pb-1.5 mb-1 border-b border-outline-variant/60">
+                    <div className="px-1 py-1 text-[10px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                      Motor Python
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKernelMenuOpen(false);
+                          onSwitchRuntimeMode('jupyter');
+                        }}
+                        className={`px-2 py-1.5 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                          runtimeMode === 'jupyter'
+                            ? 'bg-primary-container text-on-primary-container'
+                            : 'bg-surface-container text-on-surface-variant hover:text-on-surface'
+                        }`}
+                      >
+                        <Server className="w-3.5 h-3.5" />
+                        <span>Termux</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setKernelMenuOpen(false);
+                          onSwitchRuntimeMode('pyodide');
+                        }}
+                        className={`px-2 py-1.5 rounded-xl text-xs font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                          runtimeMode === 'pyodide'
+                            ? 'bg-primary-container text-on-primary-container'
+                            : 'bg-surface-container text-on-surface-variant hover:text-on-surface'
+                        }`}
+                      >
+                        <Globe className="w-3.5 h-3.5" />
+                        <span>Pyodide</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
                 {(kernelState === 'DISCONNECTED' || kernelState === 'DEAD') && (
                   <button
                     type="button"

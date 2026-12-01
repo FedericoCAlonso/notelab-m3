@@ -59,6 +59,9 @@ export interface IJupyterGateway {
   getNotebook(path: string): Promise<{ notebook: NotebookDocument; lastModified: string }>;
   getNotebookMetadata?(path: string): Promise<{ lastModified: string } | null>;
   saveNotebook(path: string, notebook: NotebookDocument): Promise<{ lastModified: string }>;
+  getTextFile?(path: string): Promise<{ content: string; lastModified: string }>;
+  getFileMetadata?(path: string): Promise<{ lastModified: string } | null>;
+  saveTextFile?(path: string, content: string): Promise<{ lastModified: string }>;
   createNotebook(path: string, notebook?: NotebookDocument): Promise<{ path: string; lastModified: string }>;
   renameNotebook(oldPath: string, newPath: string): Promise<{ path: string; lastModified: string }>;
   renameItem?(oldPath: string, newPath: string): Promise<{ path: string; lastModified: string }>;
@@ -353,6 +356,69 @@ export class JupyterHttpWebSocketGateway implements IJupyterGateway {
       type: 'notebook',
       format: 'json',
       content: serializeNotebookDocument(notebook),
+    };
+    const performPut = () =>
+      this.requestJson<JupyterContentItem>(`/api/contents/${encoded}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      });
+
+    try {
+      const item = await performPut();
+      return { lastModified: item.last_modified };
+    } catch (error) {
+      const slashIdx = clean.lastIndexOf('/');
+      if (
+        slashIdx > 0 &&
+        error instanceof JupyterGatewayError &&
+        error.status === 404
+      ) {
+        await this.createDirectory(clean.slice(0, slashIdx));
+        const item = await performPut();
+        return { lastModified: item.last_modified };
+      }
+      throw error;
+    }
+  }
+
+  async getTextFile(path: string): Promise<{ content: string; lastModified: string }> {
+    const encoded = encodeJupyterPath(path);
+    const item = await this.requestJson<JupyterContentItem>(
+      `/api/contents/${encoded}?type=file&format=text&content=1`,
+      { method: 'GET' }
+    );
+    if (typeof item.content !== 'string') {
+      throw new JupyterGatewayError('El archivo remoto no contiene texto plano válido');
+    }
+    return {
+      content: item.content,
+      lastModified: item.last_modified,
+    };
+  }
+
+  async getFileMetadata(path: string): Promise<{ lastModified: string } | null> {
+    const encoded = encodeJupyterPath(path);
+    try {
+      const item = await this.requestJson<JupyterContentItem>(
+        `/api/contents/${encoded}?type=file&content=0`,
+        { method: 'GET' }
+      );
+      return { lastModified: item.last_modified };
+    } catch (error) {
+      if (error instanceof JupyterGatewayError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  async saveTextFile(path: string, content: string): Promise<{ lastModified: string }> {
+    const clean = path.replace(/^\/+|\/+$/g, '');
+    const encoded = encodeJupyterPath(clean);
+    const payload = {
+      type: 'file',
+      format: 'text',
+      content,
     };
     const performPut = () =>
       this.requestJson<JupyterContentItem>(`/api/contents/${encoded}`, {

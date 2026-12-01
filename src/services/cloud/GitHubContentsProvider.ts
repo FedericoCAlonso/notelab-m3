@@ -392,6 +392,27 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
     }
   }
 
+  private async fetchBlobBase64(sha: string): Promise<string> {
+    const blob = await this.requestGitHub<{ content?: string; encoding?: string }>(
+      `/repos/${encodeURIComponent(this.settings.owner)}/${encodeURIComponent(this.settings.repo)}/git/blobs/${encodeURIComponent(sha)}`
+    );
+    if (typeof blob.content !== 'string') {
+      throw new CloudSyncError('GitHub no devolvió contenido en el blob remoto');
+    }
+    return blob.content;
+  }
+
+  private async decodeGitHubFileItem(item: GitHubContentResponse): Promise<string> {
+    if (typeof item.content === 'string' && item.content.length > 0 && (item.size ?? 0) <= 950_000) {
+      return base64ToUtf8(item.content);
+    }
+    if (item.sha) {
+      const blobBase64 = await this.fetchBlobBase64(item.sha);
+      return base64ToUtf8(blobBase64);
+    }
+    return typeof item.content === 'string' ? base64ToUtf8(item.content) : '';
+  }
+
   async pull(path: string): Promise<CloudPullResult> {
     const repoPath = encodePathSegments(this.resolveRepoPath(path));
     const ref = encodeURIComponent(this.settings.branch);
@@ -399,11 +420,11 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
       `/repos/${encodeURIComponent(this.settings.owner)}/${encodeURIComponent(this.settings.repo)}/contents/${repoPath}?ref=${ref}`
     );
 
-    if (Array.isArray(item) || item.type !== 'file' || typeof item.content !== 'string') {
+    if (Array.isArray(item) || item.type !== 'file') {
       throw new CloudSyncError('El recurso remoto en GitHub no es un archivo .ipynb válido');
     }
 
-    const decoded = base64ToUtf8(item.content);
+    const decoded = await this.decodeGitHubFileItem(item);
     let rawJson: RawNotebookDocumentJson;
     try {
       rawJson = JSON.parse(decoded) as RawNotebookDocumentJson;
@@ -531,7 +552,44 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
     }
   }
 
-  private async listAllFilesRecursive(
+  private async listAllFilesViaGitTree(
+    dirPath: string
+  ): Promise<Array<{ logicalPath: string; sha: string }> | null> {
+    const ref = encodeURIComponent(this.settings.branch);
+    try {
+      const res = await this.requestGitHub<{
+        truncated?: boolean;
+        tree?: Array<{ path: string; type: string; sha: string }>;
+      }>(
+        `/repos/${encodeURIComponent(this.settings.owner)}/${encodeURIComponent(this.settings.repo)}/git/trees/${ref}?recursive=1`
+      );
+      if (!Array.isArray(res.tree) || res.truncated) {
+        return null;
+      }
+
+      const targetRepoPrefix = cleanPathSegments(this.resolveRepoPath(dirPath));
+      const prefixWithSlash = targetRepoPrefix ? `${targetRepoPrefix}/` : '';
+      const files: Array<{ logicalPath: string; sha: string }> = [];
+
+      for (const entry of res.tree) {
+        if (entry.type !== 'blob') continue;
+        const cleanEntryPath = cleanPathSegments(entry.path);
+        if (prefixWithSlash && !cleanEntryPath.startsWith(prefixWithSlash)) {
+          continue;
+        }
+        files.push({
+          logicalPath: this.toLogicalPath(cleanEntryPath),
+          sha: entry.sha,
+        });
+      }
+
+      return files;
+    } catch {
+      return null;
+    }
+  }
+
+  private async listAllFilesRecursiveByContents(
     dirPath: string
   ): Promise<Array<{ logicalPath: string; sha: string }>> {
     const entries = await this.listRaw(dirPath);
@@ -540,7 +598,7 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
     for (const entry of entries) {
       const logical = this.toLogicalPath(entry.path);
       if (entry.type === 'dir') {
-        const subFiles = await this.listAllFilesRecursive(logical);
+        const subFiles = await this.listAllFilesRecursiveByContents(logical);
         files.push(...subFiles);
       } else if (entry.type === 'file') {
         files.push({ logicalPath: logical, sha: entry.sha });
@@ -548,6 +606,12 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
     }
 
     return files;
+  }
+
+  private async listAllFilesRecursive(
+    dirPath: string
+  ): Promise<Array<{ logicalPath: string; sha: string }>> {
+    return this.listAllFilesRecursiveByContents(dirPath);
   }
 
   async ensureDirectory(dirPath: string): Promise<void> {
@@ -668,7 +732,9 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
    * for syncing Reactive Technical Notes.
    */
   async listMarkdownFiles(): Promise<CloudRemoteItem[]> {
-    const files = await this.listAllFilesRecursive('');
+    const files =
+      (await this.listAllFilesViaGitTree('')) ??
+      (await this.listAllFilesRecursiveByContents(''));
     return files
       .filter((f) => /\.md$/i.test(f.logicalPath) && f.logicalPath.toLowerCase() !== 'readme.md')
       .map((f) => ({
@@ -687,31 +753,40 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
     const item = await this.requestGitHub<GitHubContentResponse>(
       `/repos/${encodeURIComponent(this.settings.owner)}/${encodeURIComponent(this.settings.repo)}/contents/${repoPath}?ref=${ref}`
     );
-    const content = typeof item.content === 'string' ? base64ToUtf8(item.content) : '';
+    if (Array.isArray(item) || item.type !== 'file') {
+      throw new CloudSyncError('El recurso remoto en GitHub no es un archivo de texto válido');
+    }
+    const content = await this.decodeGitHubFileItem(item);
     return { content, sha: item.sha };
   }
 
   async pushTextFile(
     path: string,
     content: string,
-    expectedSha?: string | null
+    expectedSha?: string | null,
+    commitMessage?: string
   ): Promise<{ sha: string }> {
     this.assertConfigured();
     const repoPath = encodePathSegments(this.resolveRepoPath(path));
 
-    let shaToUse = expectedSha ?? null;
-    if (!shaToUse) {
+    // Conflict-safe check: do not silently overwrite an existing remote file when client has no SHA
+    if (!expectedSha) {
       const existing = await this.getRemoteVersion(path);
-      shaToUse = existing?.sha ?? null;
+      if (existing) {
+        throw new CloudSyncError(
+          'La nota reactiva ya existe en GitHub con una versión distinta.',
+          { status: 409, isConflict: true }
+        );
+      }
     }
 
     const body: Record<string, string> = {
-      message: `NoteLab M3: guardar nota reactiva ${path}`,
+      message: commitMessage || `NoteLab M3: guardar nota reactiva ${cleanPathSegments(path)}`,
       content: utf8ToBase64(content),
       branch: this.settings.branch,
     };
-    if (shaToUse) {
-      body.sha = shaToUse;
+    if (expectedSha) {
+      body.sha = expectedSha;
     }
 
     const res = await this.requestGitHub<GitHubWriteResponse>(
@@ -722,6 +797,11 @@ export class GitHubContentsProvider implements ICloudSyncProvider {
       }
     );
 
-    return { sha: res.content?.sha ?? shaToUse ?? '' };
+    const newSha = res.content?.sha;
+    if (!newSha) {
+      throw new CloudSyncError('GitHub no devolvió el SHA de la nota reactiva guardada');
+    }
+
+    return { sha: newSha };
   }
 }

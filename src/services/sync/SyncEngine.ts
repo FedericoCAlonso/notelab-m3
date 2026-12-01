@@ -14,12 +14,14 @@ import { NotebookDocument, SyncStatus, SyncTarget } from '../../types/nbformat';
 export interface SyncConflict {
   path: string;
   target: SyncTarget;
+  docKind?: 'ipynb' | 'md';
   message: string;
 }
 
 export interface SyncStatusEvent {
   path: string;
   target: SyncTarget;
+  docKind?: 'ipynb' | 'md';
   status: SyncStatus;
   message?: string;
   conflict?: SyncConflict;
@@ -38,8 +40,9 @@ const DEBOUNCE_MS = 800;
 const BASE_BACKOFF_MS = 1000;
 const MAX_BACKOFF_MS = 30000;
 
-function makeConflictCopyPath(originalPath: string): string {
-  const withoutExt = originalPath.replace(/\.ipynb$/i, '');
+function makeConflictCopyPath(originalPath: string, docKind: 'ipynb' | 'md' = 'ipynb'): string {
+  const ext = docKind === 'md' ? '.md' : '.ipynb';
+  const withoutExt = originalPath.replace(/\.(ipynb|md)$/i, '');
   const now = new Date();
   const stamp = [
     now.getFullYear(),
@@ -50,7 +53,7 @@ function makeConflictCopyPath(originalPath: string): string {
     String(now.getMinutes()).padStart(2, '0'),
     String(now.getSeconds()).padStart(2, '0'),
   ].join('');
-  return `${withoutExt}_copia_${stamp}.ipynb`;
+  return `${withoutExt}_copia_${stamp}${ext}`;
 }
 
 export class SyncEngine {
@@ -328,13 +331,15 @@ export class SyncEngine {
     path: string,
     target: SyncTarget,
     action: 'save' | 'create',
-    resetRetry: boolean
+    resetRetry: boolean,
+    docKind: 'ipynb' | 'md' = 'ipynb'
   ): Promise<void> {
     const existing = await this.storage.getOutboxItem(path, target);
     const now = Date.now();
     const item: OutboxItem = {
       id: makeOutboxId(target, path),
       target,
+      docKind: existing?.docKind ?? docKind,
       path,
       action,
       createdAt: existing?.createdAt ?? now,
@@ -364,7 +369,11 @@ export class SyncEngine {
           continue;
         }
 
-        const result = await this.syncSingleTarget(item.path, target);
+        const isReactiveMd =
+          item.docKind === 'md' || item.path.toLowerCase().endsWith('.md');
+        const result = isReactiveMd
+          ? await this.syncReactiveSingleTarget(item.path, target)
+          : await this.syncSingleTarget(item.path, target);
         if (!result.ok && !result.conflict) {
           const updated = await this.storage.getOutboxItem(item.path, target);
           if (
@@ -705,7 +714,8 @@ export class SyncEngine {
   private async bumpOutboxRetry(
     path: string,
     target: SyncTarget,
-    lastError: string
+    lastError: string,
+    docKind?: 'ipynb' | 'md'
   ): Promise<void> {
     const existing = await this.storage.getOutboxItem(path, target);
     const retryCount = (existing?.retryCount ?? 0) + 1;
@@ -715,6 +725,7 @@ export class SyncEngine {
     await this.storage.putOutboxItem({
       id: makeOutboxId(target, path),
       target,
+      docKind: docKind ?? existing?.docKind ?? (path.toLowerCase().endsWith('.md') ? 'md' : 'ipynb'),
       path,
       action: existing?.action ?? 'save',
       createdAt: existing?.createdAt ?? Date.now(),
@@ -876,5 +887,422 @@ export class SyncEngine {
       }
       throw jupyterError;
     }
+  }
+
+  // =========================================================================
+  // Reactive Markdown (.md) unified Outbox Sync & Conflict Resolution
+  // =========================================================================
+
+  async scheduleReactiveSave(path: string, content: string): Promise<void> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc) return;
+    const existing = await this.storage.getReactiveDoc(path);
+    const now = Date.now();
+    const cloudActive = this.isCloudActive();
+
+    await this.storage.putReactiveDoc({
+      path,
+      content,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      syncedAt: existing?.syncedAt ?? null,
+      pendingSync: true,
+      isLocalOnly: existing?.isLocalOnly ?? true,
+      serverLastModified: existing?.serverLastModified ?? null,
+      cloudSha: existing?.cloudSha ?? null,
+      cloudSyncedAt: existing?.cloudSyncedAt ?? null,
+      pendingCloudSync: cloudActive ? true : (existing?.pendingCloudSync ?? false),
+      pythonOutputCache: existing?.pythonOutputCache,
+    });
+
+    this.emit({ path, target: 'jupyter', docKind: 'md', status: 'pending' });
+    if (cloudActive) {
+      this.emit({ path, target: 'cloud', docKind: 'md', status: 'pending' });
+    }
+
+    const timerKey = `md:${path}`;
+    const prevTimer = this.debounceTimers.get(timerKey);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+    }
+
+    const timer = setTimeout(() => {
+      this.debounceTimers.delete(timerKey);
+      void (async () => {
+        if (this.destroyed) return;
+        await this.putOutboxEntry(path, 'jupyter', existing?.isLocalOnly ? 'create' : 'save', false, 'md');
+        if (this.isCloudActive()) {
+          await this.putOutboxEntry(path, 'cloud', existing?.isLocalOnly ? 'create' : 'save', false, 'md');
+        }
+        await this.flushOutbox();
+      })();
+    }, DEBOUNCE_MS);
+
+    this.debounceTimers.set(timerKey, timer);
+  }
+
+  async forceSyncReactiveDoc(path: string, content?: string): Promise<SyncActionResult> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc) {
+      return { ok: false, offline: false, error: 'Almacenamiento de notas reactivas no disponible' };
+    }
+
+    const timerKey = `md:${path}`;
+    const prevTimer = this.debounceTimers.get(timerKey);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      this.debounceTimers.delete(timerKey);
+    }
+
+    const cloudActive = this.isCloudActive();
+    if (content !== undefined) {
+      const existing = await this.storage.getReactiveDoc(path);
+      const now = Date.now();
+      await this.storage.putReactiveDoc({
+        path,
+        content,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        syncedAt: existing?.syncedAt ?? null,
+        pendingSync: true,
+        isLocalOnly: existing?.isLocalOnly ?? true,
+        serverLastModified: existing?.serverLastModified ?? null,
+        cloudSha: existing?.cloudSha ?? null,
+        cloudSyncedAt: existing?.cloudSyncedAt ?? null,
+        pendingCloudSync: cloudActive ? true : (existing?.pendingCloudSync ?? false),
+        pythonOutputCache: existing?.pythonOutputCache,
+      });
+    }
+
+    const supportsJupyterText = typeof this.gateway.saveTextFile === 'function';
+    if (supportsJupyterText) {
+      await this.putOutboxEntry(path, 'jupyter', 'save', true, 'md');
+    }
+    if (cloudActive) {
+      await this.putOutboxEntry(path, 'cloud', 'save', true, 'md');
+    }
+
+    const jupyterResult: SyncActionResult = supportsJupyterText
+      ? await this.syncReactiveSingleTarget(path, 'jupyter')
+      : { ok: true, offline: false };
+
+    if (cloudActive) {
+      const cloudResult = await this.syncReactiveSingleTarget(path, 'cloud');
+      if (cloudResult.conflict) return cloudResult;
+      if (!cloudResult.ok) return cloudResult;
+      return cloudResult;
+    }
+
+    return jupyterResult;
+  }
+
+  private async syncReactiveSingleTarget(
+    path: string,
+    target: SyncTarget
+  ): Promise<SyncActionResult> {
+    if (target === 'cloud') {
+      return this.syncReactiveCloudPath(path);
+    }
+    return this.syncReactiveJupyterPath(path);
+  }
+
+  private async syncReactiveJupyterPath(path: string): Promise<SyncActionResult> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc || !this.gateway.saveTextFile) {
+      await this.storage.deleteOutboxItem(path, 'jupyter');
+      return { ok: true, offline: false };
+    }
+
+    const record = await this.storage.getReactiveDoc(path);
+    if (!record) {
+      await this.storage.deleteOutboxItem(path, 'jupyter');
+      return { ok: true, offline: false };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await this.bumpOutboxRetry(path, 'jupyter', 'Sin conexión de red', 'md');
+      this.emit({ path, target: 'jupyter', docKind: 'md', status: 'offline', message: 'Sin conexión: guardado localmente' });
+      return { ok: false, offline: true, error: 'Sin conexión de red' };
+    }
+
+    this.emit({ path, target: 'jupyter', docKind: 'md', status: 'saving' });
+
+    try {
+      if (
+        record.serverLastModified &&
+        !record.isLocalOnly &&
+        typeof this.gateway.getFileMetadata === 'function'
+      ) {
+        const remoteMeta = await this.gateway.getFileMetadata(path);
+        if (remoteMeta && remoteMeta.lastModified !== record.serverLastModified) {
+          await this.storage.deleteOutboxItem(path, 'jupyter');
+          const conflict: SyncConflict = {
+            path,
+            target: 'jupyter',
+            docKind: 'md',
+            message: 'La nota reactiva fue modificada en Jupyter Server desde otro lugar.',
+          };
+          this.emit({
+            path,
+            target: 'jupyter',
+            docKind: 'md',
+            status: 'conflict',
+            message: conflict.message,
+            conflict,
+          });
+          return { ok: false, offline: false, error: conflict.message, conflict };
+        }
+      }
+
+      const { lastModified } = await this.gateway.saveTextFile(path, record.content);
+      const latest = await this.storage.getReactiveDoc(path);
+      const stillMatches = latest && latest.updatedAt === record.updatedAt;
+
+      if (latest) {
+        await this.storage.putReactiveDoc({
+          ...latest,
+          syncedAt: Date.now(),
+          pendingSync: !stillMatches,
+          isLocalOnly: false,
+          serverLastModified: lastModified,
+        });
+      }
+
+      if (stillMatches) {
+        await this.storage.deleteOutboxItem(path, 'jupyter');
+        this.emit({ path, target: 'jupyter', docKind: 'md', status: 'synced', message: 'Guardado en Termux' });
+      } else {
+        this.emit({ path, target: 'jupyter', docKind: 'md', status: 'pending' });
+      }
+
+      return { ok: true, offline: false };
+    } catch (error) {
+      const isNetwork = error instanceof JupyterGatewayError ? error.isNetworkError : true;
+      const errMsg = error instanceof Error ? error.message : 'Error al sincronizar .md con Termux';
+      await this.bumpOutboxRetry(path, 'jupyter', errMsg, 'md');
+      this.emit({
+        path,
+        target: 'jupyter',
+        docKind: 'md',
+        status: isNetwork ? 'offline' : 'error',
+        message: isNetwork ? 'Sin conexión: guardado localmente' : errMsg,
+      });
+      return { ok: false, offline: isNetwork, error: errMsg };
+    }
+  }
+
+  private async syncReactiveCloudPath(path: string): Promise<SyncActionResult> {
+    if (
+      !this.cloudProvider ||
+      !this.cloudProvider.isConfigured() ||
+      !this.cloudProvider.pushTextFile ||
+      !this.storage.getReactiveDoc ||
+      !this.storage.putReactiveDoc
+    ) {
+      await this.storage.deleteOutboxItem(path, 'cloud');
+      return { ok: true, offline: false };
+    }
+
+    const record = await this.storage.getReactiveDoc(path);
+    if (!record) {
+      await this.storage.deleteOutboxItem(path, 'cloud');
+      return { ok: true, offline: false };
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      await this.bumpOutboxRetry(path, 'cloud', 'Sin conexión de red', 'md');
+      this.emit({ path, target: 'cloud', docKind: 'md', status: 'offline', message: 'Nube offline: pendiente' });
+      return { ok: false, offline: true, error: 'Sin conexión de red' };
+    }
+
+    this.emit({ path, target: 'cloud', docKind: 'md', status: 'saving' });
+
+    try {
+      const pushed = await this.cloudProvider.pushTextFile(
+        path,
+        record.content,
+        record.cloudSha ?? null
+      );
+
+      const latest = await this.storage.getReactiveDoc(path);
+      const stillMatches = latest && latest.updatedAt === record.updatedAt;
+
+      if (latest) {
+        await this.storage.putReactiveDoc({
+          ...latest,
+          cloudSha: pushed.sha,
+          cloudSyncedAt: Date.now(),
+          pendingCloudSync: !stillMatches,
+        });
+      }
+
+      if (stillMatches) {
+        await this.storage.deleteOutboxItem(path, 'cloud');
+        this.emit({ path, target: 'cloud', docKind: 'md', status: 'synced', message: 'Guardado en GitHub' });
+      } else {
+        this.emit({ path, target: 'cloud', docKind: 'md', status: 'pending' });
+      }
+
+      return { ok: true, offline: false };
+    } catch (error) {
+      if (error instanceof CloudSyncError && error.isConflict) {
+        await this.storage.deleteOutboxItem(path, 'cloud');
+        const conflict: SyncConflict = {
+          path,
+          target: 'cloud',
+          docKind: 'md',
+          message: error.message || 'Conflicto con versión remota en GitHub.',
+        };
+        this.emit({
+          path,
+          target: 'cloud',
+          docKind: 'md',
+          status: 'conflict',
+          message: conflict.message,
+          conflict,
+        });
+        return { ok: false, offline: false, error: conflict.message, conflict };
+      }
+
+      const isNetwork = error instanceof CloudSyncError ? error.isNetworkError : true;
+      const errMsg = error instanceof Error ? error.message : 'Error al sincronizar nota reactiva con la nube';
+      await this.bumpOutboxRetry(path, 'cloud', errMsg, 'md');
+      this.emit({
+        path,
+        target: 'cloud',
+        docKind: 'md',
+        status: isNetwork ? 'offline' : 'error',
+        message: isNetwork ? 'Nube sin conexión: guardado localmente' : errMsg,
+      });
+      return { ok: false, offline: isNetwork, error: errMsg };
+    }
+  }
+
+  async resolveReactiveConflictKeepLocal(path: string, target: SyncTarget): Promise<void> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc) return;
+    const record = await this.storage.getReactiveDoc(path);
+    if (!record) return;
+
+    if (target === 'cloud') {
+      if (!this.cloudProvider || !this.cloudProvider.isConfigured() || !this.cloudProvider.pushTextFile) return;
+      this.emit({ path, target: 'cloud', docKind: 'md', status: 'saving' });
+      const remote = await this.cloudProvider.getRemoteVersion(path);
+      const res = await this.cloudProvider.pushTextFile(
+        path,
+        record.content,
+        remote?.sha ?? null,
+        `NoteLab M3: resolver conflicto (conservar local) en ${path}`
+      );
+      await this.storage.putReactiveDoc({
+        ...record,
+        cloudSha: res.sha,
+        cloudSyncedAt: Date.now(),
+        pendingCloudSync: false,
+      });
+      await this.storage.deleteOutboxItem(path, 'cloud');
+      this.emit({ path, target: 'cloud', docKind: 'md', status: 'synced', message: 'Guardado en GitHub' });
+      return;
+    }
+
+    if (!this.gateway.saveTextFile) return;
+    this.emit({ path, target: 'jupyter', docKind: 'md', status: 'saving' });
+    const { lastModified } = await this.gateway.saveTextFile(path, record.content);
+    await this.storage.putReactiveDoc({
+      ...record,
+      syncedAt: Date.now(),
+      pendingSync: false,
+      isLocalOnly: false,
+      serverLastModified: lastModified,
+    });
+    await this.storage.deleteOutboxItem(path, 'jupyter');
+    this.emit({ path, target: 'jupyter', docKind: 'md', status: 'synced', message: 'Guardado en Termux' });
+  }
+
+  async resolveReactiveConflictUseRemote(path: string, target: SyncTarget): Promise<string> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc) {
+      throw new Error('Almacenamiento no disponible');
+    }
+    const existing = await this.storage.getReactiveDoc(path);
+    const now = Date.now();
+
+    if (target === 'cloud') {
+      if (!this.cloudProvider || !this.cloudProvider.isConfigured() || !this.cloudProvider.pullTextFile) {
+        throw new Error('Proveedor de nube no configurado');
+      }
+      const pulled = await this.cloudProvider.pullTextFile(path);
+      await this.storage.putReactiveDoc({
+        path,
+        content: pulled.content,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+        syncedAt: existing?.syncedAt ?? null,
+        pendingSync: existing?.pendingSync ?? false,
+        isLocalOnly: existing?.isLocalOnly ?? false,
+        serverLastModified: existing?.serverLastModified ?? null,
+        cloudSha: pulled.sha,
+        cloudSyncedAt: now,
+        pendingCloudSync: false,
+        pythonOutputCache: existing?.pythonOutputCache,
+      });
+      await this.storage.deleteOutboxItem(path, 'cloud');
+      this.emit({ path, target: 'cloud', docKind: 'md', status: 'synced', message: 'Actualizado desde GitHub' });
+      return pulled.content;
+    }
+
+    if (!this.gateway.getTextFile) {
+      throw new Error('Lectura de archivos de texto no soportada por el gateway');
+    }
+    const remote = await this.gateway.getTextFile(path);
+    await this.storage.putReactiveDoc({
+      path,
+      content: remote.content,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+      syncedAt: now,
+      pendingSync: false,
+      isLocalOnly: false,
+      serverLastModified: remote.lastModified,
+      cloudSha: existing?.cloudSha ?? null,
+      cloudSyncedAt: existing?.cloudSyncedAt ?? null,
+      pendingCloudSync: this.isCloudActive(),
+      pythonOutputCache: existing?.pythonOutputCache,
+    });
+    await this.storage.deleteOutboxItem(path, 'jupyter');
+    this.emit({ path, target: 'jupyter', docKind: 'md', status: 'synced', message: 'Actualizado desde Termux' });
+    return remote.content;
+  }
+
+  async resolveReactiveConflictSaveCopy(
+    path: string,
+    target: SyncTarget
+  ): Promise<{ copyPath: string; remoteContent: string }> {
+    if (!this.storage.getReactiveDoc || !this.storage.putReactiveDoc) {
+      throw new Error('Almacenamiento no disponible');
+    }
+    const localRecord = await this.storage.getReactiveDoc(path);
+    const copyPath = makeConflictCopyPath(path, 'md');
+    const now = Date.now();
+
+    if (localRecord) {
+      await this.storage.putReactiveDoc({
+        path: copyPath,
+        content: localRecord.content,
+        createdAt: now,
+        updatedAt: now,
+        syncedAt: null,
+        pendingSync: true,
+        isLocalOnly: true,
+        serverLastModified: null,
+        cloudSha: null,
+        cloudSyncedAt: null,
+        pendingCloudSync: this.isCloudActive(),
+        pythonOutputCache: localRecord.pythonOutputCache,
+      });
+      await this.putOutboxEntry(copyPath, 'jupyter', 'create', true, 'md');
+      if (this.isCloudActive()) {
+        await this.putOutboxEntry(copyPath, 'cloud', 'create', true, 'md');
+      }
+    }
+
+    const remoteContent = await this.resolveReactiveConflictUseRemote(path, target);
+    void this.flushOutbox();
+    return { copyPath, remoteContent };
   }
 }

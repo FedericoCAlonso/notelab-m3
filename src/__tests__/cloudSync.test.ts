@@ -18,6 +18,7 @@ import {
   INotebookStorage,
   OutboxItem,
   StoredNotebookRecord,
+  StoredReactiveDocRecord,
   makeOutboxId,
 } from '../services/storage/NotebookDB';
 import { SyncEngine, SyncStatusEvent } from '../services/sync/SyncEngine';
@@ -25,6 +26,7 @@ import { createCodeCell, createMarkdownCell } from '../types/nbformat';
 
 function createTargetedMemoryStorage(): INotebookStorage {
   const notebooks = new Map<string, StoredNotebookRecord>();
+  const reactiveDocs = new Map<string, StoredReactiveDocRecord>();
   const outbox = new Map<string, OutboxItem>();
   let settings = DEFAULT_CONNECTION_SETTINGS;
 
@@ -37,6 +39,14 @@ function createTargetedMemoryStorage(): INotebookStorage {
       notebooks.delete(path);
     },
     listAllNotebooks: async () => Array.from(notebooks.values()),
+    getReactiveDoc: async (path) => reactiveDocs.get(path),
+    putReactiveDoc: async (rec) => {
+      reactiveDocs.set(rec.path, rec);
+    },
+    deleteReactiveDoc: async (path) => {
+      reactiveDocs.delete(path);
+    },
+    listAllReactiveDocs: async () => Array.from(reactiveDocs.values()),
     getOutboxItem: async (path, target = 'jupyter') =>
       outbox.get(makeOutboxId(target, path)),
     putOutboxItem: async (item) => {
@@ -310,6 +320,131 @@ describe('SyncEngine (Cloud + Conflict Resolution)', () => {
 
     const cached = await storage.getNotebook('remoto.ipynb');
     expect(cached?.cloudSha).toBe('sha-gh');
+
+    engine.destroy();
+  });
+
+  it('uses Git Trees API in 1 request for listMarkdownFiles and Git Blobs API for >1MB notebooks', async () => {
+    const bigNotebook = {
+      nbformat: 4 as const,
+      nbformat_minor: 5,
+      metadata: {},
+      cells: [createMarkdownCell('# Notebook con foto de pizarrón')],
+    };
+    const encodedBig = utf8ToBase64(JSON.stringify(bigNotebook));
+
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('/git/trees/main?recursive=1')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            truncated: false,
+            tree: [
+              { path: 'apuntes/README.md', type: 'blob', sha: 's0' },
+              { path: 'apuntes/memoria.md', type: 'blob', sha: 's1' },
+              { path: 'apuntes/fisica/tp1.md', type: 'blob', sha: 's2' },
+              { path: 'otro/ignorar.md', type: 'blob', sha: 's3' },
+            ],
+          }),
+        };
+      }
+      if (url.includes('/contents/apuntes/grande.ipynb')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            name: 'grande.ipynb',
+            path: 'apuntes/grande.ipynb',
+            sha: 'blob-sha-99',
+            size: 1_500_000,
+            type: 'file',
+            content: '',
+          }),
+        };
+      }
+      if (url.includes('/git/blobs/blob-sha-99')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            sha: 'blob-sha-99',
+            encoding: 'base64',
+            content: encodedBig,
+          }),
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = new GitHubContentsProvider({
+      enabled: true,
+      provider: 'github',
+      owner: 'user',
+      repo: 'notes',
+      branch: 'main',
+      basePath: 'apuntes',
+      token: 'pat_123',
+    });
+
+    const mdFiles = await provider.listMarkdownFiles();
+    expect(mdFiles.map((f) => f.path)).toEqual(['fisica/tp1.md', 'memoria.md']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    const pulled = await provider.pull('grande.ipynb');
+    expect(pulled.sha).toBe('blob-sha-99');
+    expect(pulled.notebook.cells[0]?.source).toBe('# Notebook con foto de pizarrón');
+  });
+
+  it('syncs reactive .md docs through unified Outbox (Termux + GitHub) with conflict resolution', async () => {
+    const storage = createTargetedMemoryStorage();
+    const events: SyncStatusEvent[] = [];
+
+    const mockGateway = {
+      saveTextFile: vi.fn(async () => ({ lastModified: '2026-12-01T10:00:00Z' })),
+      getTextFile: vi.fn(async () => ({
+        content: '# Versión Termux',
+        lastModified: '2026-12-01T10:00:00Z',
+      })),
+    } as unknown as IJupyterGateway;
+
+    let failConflict = true;
+    const mockCloud: ICloudSyncProvider = {
+      configure: vi.fn(),
+      isConfigured: () => true,
+      testConnection: vi.fn(async () => ({ ok: true })),
+      getRemoteVersion: vi.fn(async () => ({ sha: 'md-sha-2' })),
+      pull: vi.fn(),
+      push: vi.fn(),
+      list: vi.fn(async () => []),
+      pullTextFile: vi.fn(async () => ({ content: '# Versión GitHub', sha: 'md-sha-2' })),
+      pushTextFile: vi.fn(async (_path, _content, expectedSha) => {
+        if (failConflict && expectedSha !== 'md-sha-2') {
+          throw new CloudSyncError('Conflicto .md', { status: 409, isConflict: true });
+        }
+        return { sha: 'md-sha-3' };
+      }),
+    };
+
+    const engine = new SyncEngine(storage, mockGateway, mockCloud);
+    engine.subscribe((e) => events.push(e));
+
+    const res = await engine.forceSyncReactiveDoc('fisica/tp1.md', '# Local');
+    expect(res.conflict?.docKind).toBe('md');
+    expect(res.conflict?.target).toBe('cloud');
+    expect(events.some((e) => e.docKind === 'md' && e.status === 'conflict')).toBe(true);
+
+    const copyRes = await engine.resolveReactiveConflictSaveCopy('fisica/tp1.md', 'cloud');
+    expect(copyRes.copyPath).toMatch(/^fisica\/tp1_copia_\d{8}_\d{6}\.md$/);
+    expect(copyRes.remoteContent).toBe('# Versión GitHub');
+    const savedCopy = await storage.getReactiveDoc?.(copyRes.copyPath);
+    expect(savedCopy?.content).toBe('# Local');
+
+    failConflict = false;
+    await engine.resolveReactiveConflictKeepLocal('fisica/tp1.md', 'cloud');
+    const afterKeep = await storage.getReactiveDoc?.('fisica/tp1.md');
+    expect(afterKeep?.cloudSha).toBe('md-sha-3');
 
     engine.destroy();
   });

@@ -1,5 +1,6 @@
 import React, { useMemo } from 'react';
 import { AlertCircle } from 'lucide-react';
+import { sanitizeSvgOutput } from '../../utils/sanitize';
 
 interface ReactiveSvgBlockProps {
   svgCode: string;
@@ -7,21 +8,10 @@ interface ReactiveSvgBlockProps {
 
 /**
  * Strips potentially unsafe elements and inline event handlers from user-authored SVG
- * while preserving pure vector primitives, labels, styles, and parametric dimensions.
+ * using DOMPurify while preserving pure vector primitives, labels, and parametric dimensions.
  */
 export function sanitizeParametricSvg(rawSvg: string): string {
-  let clean = rawSvg.trim();
-  // Remove dangerous elements completely
-  clean = clean.replace(
-    /<(script|iframe|object|embed|foreignObject)\b[^>]*>[\s\S]*?<\/\1>/gi,
-    ''
-  );
-  clean = clean.replace(/<(script|iframe|object|embed|foreignObject)\b[^>]*\/?>/gi, '');
-  // Remove on* event handlers (onclick, onload, etc.)
-  clean = clean.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '');
-  // Neutralize javascript: URIs
-  clean = clean.replace(/(?:href|xlink:href)\s*=\s*["']\s*javascript:[^"']*["']/gi, '');
-  return clean;
+  return sanitizeSvgOutput(rawSvg);
 }
 
 export const ReactiveSvgBlock: React.FC<ReactiveSvgBlockProps> = ({ svgCode }) => {

@@ -1,4 +1,4 @@
-import { EvaluatedDocument } from '../parser/types';
+import { CodeBlock, EvaluatedDocument } from '../parser/types';
 
 export interface ReactivePythonBridgeSnapshot {
   preambleCode: string;
@@ -63,6 +63,51 @@ export function parsePythonBlockVisibility(meta?: string): 'output-only' | 'show
     return 'show-code';
   }
   return 'output-only';
+}
+
+/**
+ * Extracts an explicit stable block ID from fence metadata, e.g.
+ * ` ```python id=grafico_costos @mostrar ` -> `"grafico_costos"`.
+ */
+export function parsePythonBlockId(meta?: string): string | null {
+  if (!meta) return null;
+  const match = meta.match(/(?:^|\s)id\s*=\s*([A-Za-z0-9_.-]+)/i);
+  return match?.[1] ?? null;
+}
+
+/**
+ * Deterministic 32-bit FNV-1a hash of normalized Python source code.
+ */
+export function hashPythonCode(code: string): string {
+  const normalized = code.replace(/\r\n/g, '\n').trim();
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < normalized.length; i += 1) {
+    hash ^= normalized.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Assigns a stable cache key to each Python block in a reactive Markdown document.
+ * Prefers explicit `id=<name>` fence metadata; otherwise hashes the normalized code
+ * (disambiguating identical duplicate blocks with a `#n` suffix).
+ */
+export function buildPythonBlockCacheKeys(
+  blocks: ReadonlyArray<Pick<CodeBlock, 'id' | 'meta' | 'content'>>
+): Map<string, string> {
+  const map = new Map<string, string>();
+  const seenCounts = new Map<string, number>();
+
+  for (const block of blocks) {
+    const explicitId = parsePythonBlockId(block.meta);
+    const baseKey = explicitId ? `id:${explicitId}` : `code:${hashPythonCode(block.content)}`;
+    const count = (seenCounts.get(baseKey) ?? 0) + 1;
+    seenCounts.set(baseKey, count);
+    map.set(block.id, count === 1 ? baseKey : `${baseKey}#${count}`);
+  }
+
+  return map;
 }
 
 /**
